@@ -369,6 +369,8 @@ class TestIndustryStandardsAndQuality(unittest.TestCase):
     def test_gui_multi_reference_handling(self):
         """Verify GUI set_reference_images and clear_reference_images correctly format state and label."""
         import tempfile
+        from PySide6.QtWidgets import QApplication
+        q_app = QApplication.instance() or QApplication(sys.argv)
         from scenepack_generator_gui_qt import FocusApp
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -394,6 +396,120 @@ class TestIndustryStandardsAndQuality(unittest.TestCase):
                 self.assertEqual(app.lbl_image_path.toolTip(), "")
             finally:
                 app.close()
+
+    def test_seconds_to_smpte_and_hms(self):
+        """Verify SMPTE timecode (HH:MM:SS:FF) and chapter duration (HH:MM:SS / MM:SS) formatting."""
+        # 1. Zero seconds
+        self.assertEqual(backend.seconds_to_smpte(0.0, fps=24.0), "00:00:00:00")
+        self.assertEqual(backend.seconds_to_hms(0.0), "00:00")
+
+        # 2. 65.5 seconds at 24fps -> 1 min, 5 sec, 12 frames
+        self.assertEqual(backend.seconds_to_smpte(65.5, fps=24.0), "00:01:05:12")
+        self.assertEqual(backend.seconds_to_hms(65.5), "01:05")
+
+        # 3. Over 1 hour: 3661 seconds -> 1 hr, 1 min, 1 sec
+        self.assertEqual(backend.seconds_to_smpte(3661.0, fps=24.0), "01:01:01:00")
+        self.assertEqual(backend.seconds_to_hms(3661.0), "01:01:01")
+
+    def test_generate_edl_cmx3600(self):
+        """Verify CMX 3600 EDL timeline export creates compliant edit entries for NLEs."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            edl_file = Path(tmpdir) / "test_timeline.edl"
+            intervals = [
+                (Path(tmpdir) / "Ep01.mp4", 10.0, 15.0, 0.5),
+                (Path(tmpdir) / "Ep02.mp4", 20.0, 25.0, 0.5)
+            ]
+            backend.generate_edl(
+                video_path=Path(tmpdir) / "Ep01.mp4",
+                intervals=intervals,
+                output_edl_path=edl_file,
+                fps=24.0,
+                sequence_name="TestScenePack"
+            )
+            self.assertTrue(edl_file.exists())
+            content = edl_file.read_text(encoding="utf-8")
+            self.assertIn("TITLE: TESTSCENEPACK", content)
+            self.assertIn("FCM: NON-DROP FRAME", content)
+            self.assertIn("001  EP01     V     C        00:00:10:00 00:00:15:00 00:00:00:00 00:00:05:00", content)
+            self.assertIn("002  EP02     V     C        00:00:20:00 00:00:25:00 00:00:05:00 00:00:10:00", content)
+            self.assertIn("* FROM CLIP NAME: Ep01.mp4", content)
+            self.assertIn("* FROM CLIP NAME: Ep02.mp4", content)
+
+    def test_generate_csv_markers_resolve_and_premiere(self):
+        """Verify CSV marker file generation for 1-click import into DaVinci Resolve and Premiere."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_file = Path(tmpdir) / "markers.csv"
+            intervals = [
+                (10.0, 14.5, 0.5),
+                (30.0, 36.0, 0.5)
+            ]
+            backend.generate_csv_markers(
+                video_path=Path(tmpdir) / "TestVideo.mp4",
+                intervals=intervals,
+                output_csv_path=csv_file,
+                fps=24.0,
+                sequence_name="MarkersSeq"
+            )
+            self.assertTrue(csv_file.exists())
+            content = csv_file.read_text(encoding="utf-8")
+            self.assertIn("Marker Name,Description,In,Out,Duration,Marker Type", content)
+            self.assertIn("Scene 001", content)
+            self.assertIn("00:00:00:00", content)
+            self.assertIn("00:00:04:12", content)
+
+    def test_generate_chapters_txt_youtube(self):
+        """Verify YouTube/Vimeo chapters text export."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            chap_file = Path(tmpdir) / "chapters.txt"
+            intervals = [
+                (0.0, 15.0, 0.5),
+                (15.0, 35.0, 0.5),
+                (35.0, 70.0, 0.5)
+            ]
+            backend.generate_chapters_txt(
+                video_path=Path(tmpdir) / "Video.mp4",
+                intervals=intervals,
+                output_txt_path=chap_file
+            )
+            self.assertTrue(chap_file.exists())
+            content = chap_file.read_text(encoding="utf-8")
+            lines = content.strip().splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertIn("00:00 Scene 01", lines[0])
+            self.assertIn("00:15 Scene 02", lines[1])
+            self.assertIn("00:35 Scene 03", lines[2])
+
+    def test_generate_premiere_xml_multi_source(self):
+        """Verify FCPXML generator cleanly tracks multiple source files across batch episodes."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            xml_file = Path(tmpdir) / "timeline.xml"
+            ep1 = Path(tmpdir) / "Episode_01.mp4"
+            ep2 = Path(tmpdir) / "Episode_02.mp4"
+            ep1.write_bytes(b"dummy1")
+            ep2.write_bytes(b"dummy2")
+
+            intervals = [
+                (ep1, 5.0, 10.0, 0.5),
+                (ep2, 12.0, 18.0, 0.5)
+            ]
+            backend.generate_premiere_xml(
+                video_path=ep1,
+                intervals=intervals,
+                output_xml_path=xml_file,
+                fps=24.0,
+                sequence_name="MultiBatchTimeline"
+            )
+            self.assertTrue(xml_file.exists())
+            content = xml_file.read_text(encoding="utf-8")
+            self.assertIn("<xmeml version=\"4\">", content)
+            self.assertIn("id=\"file-1\"", content)
+            self.assertIn("id=\"file-2\"", content)
+            self.assertIn("Episode_01.mp4", content)
+            self.assertIn("Episode_02.mp4", content)
 
 
 if __name__ == "__main__":

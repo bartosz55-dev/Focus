@@ -6,6 +6,16 @@ All notable changes, milestones, and release notes for **Focus AI Scenepack Gene
 
 ---
 
+## v2.4.3 (2026-10-30) - Universal NLE timeline suite, EBU R128 loudness normalization, and camera cut snapping
+
+* Universal NLE timeline suite: automated timeline export across 4 industry standards including Apple FCPXML (.xml for Premiere Pro and DaVinci Resolve), CMX 3600 EDL (.edl for Avid and Vegas), CSV timeline markers (_markers.csv for Resolve and Premiere marker import), and YouTube chapter timestamps (_chapters.txt).
+* Multi-source timeline generation: updated FCPXML generator to support multi-video and multi-episode batch intervals, correctly mapping source media to independent file tracks.
+* EBU R128 broadcast loudness normalization: integrated ITU-R BS.1770-4 and EBU R128 audio normalization targeting -16 LUFS integrated and -1.5 dB True Peak to balance volume levels across different scenes.
+* Smart camera cut snapping: aligned clip start and end boundaries to camera shot cuts within 0.8s, eliminating awkward mid-movement cuts even when voice activity detection is disabled.
+* Motion-adaptive bwdif deinterlacer: added deinterlacing filter for 1080i TV broadcast recordings and DVD rips to remove comb-like horizontal artifacts.
+* Exact fractional framerate conformance: preserved fractional framerate ratios (23.976, 29.97, 59.94 fps) to eliminate duplicate frame micro-stutters, and added custom framerate conform support.
+* GUI and CLI controls: added toggles for cut snapping, loudness normalization, and deinterlacing in both the Qt desktop interface and the command-line interface.
+
 ## v2.4.2 (2026-10-14) - Multi-core frame preprocessing, fast-seek navigation, and font stack cleanup
 
 * Parallel frame preprocessing: moved frame downscaling and color conversion from the single-threaded video decode loop into worker threads, distributing resize computations across all available CPU cores.

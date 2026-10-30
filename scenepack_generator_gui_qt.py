@@ -504,9 +504,9 @@ class PreferencesDialog(QDialog):
         ver_layout.addWidget(lbl_ver_title)
 
         ver_desc_text = (
-            "Wydanie v2.4.2 • Multi-Core Frame Preprocessing, Fast-Seek Navigation & Font Stack Cleanup"
+            "Wydanie v2.4.3 • Universal NLE Timeline Suite, EBU R128 Loudness Normalization & Camera Cut Snapping"
             if cur_lang == "Polski" else
-            "Release v2.4.2 • Multi-Core Frame Preprocessing, Fast-Seek Navigation & Font Stack Cleanup"
+            "Release v2.4.3 • Universal NLE Timeline Suite, EBU R128 Loudness Normalization & Camera Cut Snapping"
         )
         lbl_ver_desc = QLabel(ver_desc_text)
         lbl_ver_desc.setStyleSheet("color: #94A3B8; font-size: 11px;")
@@ -699,7 +699,8 @@ class FocusApp(QMainWindow):
             "video_codec": "Auto (Fastest Hardware H.264)", "container_format": "MP4 (.mp4)",
             "play_sound": True, "appearance_mode": "Dark", "theme": "violet",
             "language": "English", "default_mode": "Real Faces",
-            "prevent_sleep": True, "auto_render": False, "export_clips_folder": False
+            "prevent_sleep": True, "auto_render": False, "export_clips_folder": False,
+            "snap_to_shots": True, "audio_normalize": False, "deinterlace": False
         }
         settings_path = Path.home() / ".focus_settings.json"
         if not settings_path.exists():
@@ -737,6 +738,9 @@ class FocusApp(QMainWindow):
                 "export_clips_folder": getattr(self, 'chk_export_clips_folder', None) and self.chk_export_clips_folder.isChecked(),
                 "auto_crop_black_bars": getattr(self, 'chk_auto_crop', None) and self.chk_auto_crop.isChecked(),
                 "export_timeline_xml": getattr(self, 'chk_export_xml', None) and self.chk_export_xml.isChecked(),
+                "snap_to_shots": getattr(self, 'chk_snap_cuts', None) and self.chk_snap_cuts.isChecked(),
+                "audio_normalize": getattr(self, 'chk_audio_normalize', None) and self.chk_audio_normalize.isChecked(),
+                "deinterlace": getattr(self, 'chk_deinterlace', None) and self.chk_deinterlace.isChecked(),
                 "prevent_sleep": getattr(self, 'prevent_sleep_enabled', True),
                 "play_sound": self.settings.get("play_sound", True),
                 "appearance_mode": self.settings.get("appearance_mode", "Dark"),
@@ -1442,27 +1446,50 @@ class FocusApp(QMainWindow):
         self.chk_export_clips_folder.toggled.connect(self.save_current_settings)
         intro_box.addWidget(self.chk_export_clips_folder)
 
-        intro_box.addSpacing(14)
+        intro_box.addStretch()
+        auto_layout.addLayout(intro_box)
+
+        # Row 2: NLE Export & Footage Conditioning Options
+        export_opts_box = QHBoxLayout()
+        export_opts_box.setSpacing(14)
+
         self.chk_auto_crop = QCheckBox(get_translation(self.current_lang, "auto_crop_enable"))
         self.chk_auto_crop.setChecked(self.settings.get("auto_crop_black_bars", True))
         self.chk_auto_crop.setToolTip(get_translation(self.current_lang, "tt_auto_crop"))
         self.chk_auto_crop.toggled.connect(self.save_current_settings)
-        intro_box.addWidget(self.chk_auto_crop)
+        export_opts_box.addWidget(self.chk_auto_crop)
 
-        intro_box.addSpacing(14)
         self.chk_export_xml = QCheckBox(get_translation(self.current_lang, "export_xml_enable"))
         self.chk_export_xml.setChecked(self.settings.get("export_timeline_xml", True))
         self.chk_export_xml.setToolTip(get_translation(self.current_lang, "tt_export_xml"))
         self.chk_export_xml.toggled.connect(self.save_current_settings)
-        intro_box.addWidget(self.chk_export_xml)
+        export_opts_box.addWidget(self.chk_export_xml)
 
-        intro_box.addStretch()
-        auto_layout.addLayout(intro_box)
+        self.chk_snap_cuts = QCheckBox(get_translation(self.current_lang, "snap_cuts_enable"))
+        self.chk_snap_cuts.setChecked(self.settings.get("snap_to_shots", True))
+        self.chk_snap_cuts.setToolTip(get_translation(self.current_lang, "tt_snap_cuts"))
+        self.chk_snap_cuts.toggled.connect(self.save_current_settings)
+        export_opts_box.addWidget(self.chk_snap_cuts)
+
+        self.chk_audio_normalize = QCheckBox(get_translation(self.current_lang, "audio_normalize_enable"))
+        self.chk_audio_normalize.setChecked(self.settings.get("audio_normalize", False))
+        self.chk_audio_normalize.setToolTip(get_translation(self.current_lang, "tt_audio_normalize"))
+        self.chk_audio_normalize.toggled.connect(self.save_current_settings)
+        export_opts_box.addWidget(self.chk_audio_normalize)
+
+        self.chk_deinterlace = QCheckBox(get_translation(self.current_lang, "deinterlace_enable"))
+        self.chk_deinterlace.setChecked(self.settings.get("deinterlace", False))
+        self.chk_deinterlace.setToolTip(get_translation(self.current_lang, "tt_deinterlace"))
+        self.chk_deinterlace.toggled.connect(self.save_current_settings)
+        export_opts_box.addWidget(self.chk_deinterlace)
+
+        export_opts_box.addStretch()
+        auto_layout.addLayout(export_opts_box)
 
         # Editor Compatibility Badge Row
         compat_row = QHBoxLayout()
         compat_row.setContentsMargins(0, 8, 0, 0)
-        self.lbl_compat_badge = QLabel("✓ CapCut & After Effects Ready • CFR 24fps • Studio 320k Audio • Rec.709 SDR • XML Timeline Ready")
+        self.lbl_compat_badge = QLabel("✓ CapCut, Premiere & Resolve Suite • CFR Accurate • EBU R128 Loudness • XML & EDL Ready")
         self.lbl_compat_badge.setObjectName("CompatBadge")
         self.lbl_compat_badge.setToolTip("Standards-compliant video and audio pipeline guaranteeing zero audio desync and seamless NLE timeline editing.")
         compat_row.addWidget(self.lbl_compat_badge)
@@ -2176,6 +2203,15 @@ class FocusApp(QMainWindow):
         if hasattr(self, "chk_export_xml"):
             self.chk_export_xml.setText(get_translation(lang_name, "export_xml_enable"))
             self.chk_export_xml.setToolTip(get_translation(lang_name, "tt_export_xml"))
+        if hasattr(self, "chk_snap_cuts"):
+            self.chk_snap_cuts.setText(get_translation(lang_name, "snap_cuts_enable"))
+            self.chk_snap_cuts.setToolTip(get_translation(lang_name, "tt_snap_cuts"))
+        if hasattr(self, "chk_audio_normalize"):
+            self.chk_audio_normalize.setText(get_translation(lang_name, "audio_normalize_enable"))
+            self.chk_audio_normalize.setToolTip(get_translation(lang_name, "tt_audio_normalize"))
+        if hasattr(self, "chk_deinterlace"):
+            self.chk_deinterlace.setText(get_translation(lang_name, "deinterlace_enable"))
+            self.chk_deinterlace.setToolTip(get_translation(lang_name, "tt_deinterlace"))
         if hasattr(self, "btn_select_all"):
             self.btn_select_all.setText(f"✅ {get_translation(lang_name, 'select_all')}")
         if hasattr(self, "btn_deselect_all"):
@@ -2711,6 +2747,9 @@ class FocusApp(QMainWindow):
             skip_outro = getattr(self, 'chk_skip_outro', None) and self.chk_skip_outro.isChecked()
             intro_mode = getattr(self, 'combo_intro_mode', None) and self.combo_intro_mode.currentText()
             intro_duration = float(getattr(self, 'input_intro_duration', None) and self.input_intro_duration.text() or 90.0)
+            snap_cuts = getattr(self, 'chk_snap_cuts', None) and self.chk_snap_cuts.isChecked()
+            if snap_cuts is None:
+                snap_cuts = True
         except ValueError:
             QMessageBox.critical(self, "Invalid Input", "Numeric parameters must be valid numbers.")
             return
@@ -2732,7 +2771,8 @@ class FocusApp(QMainWindow):
             vad_enabled, vad_buffer, vad_speaker_enabled, vad_speaker_threshold,
             self.current_mode, self.queue_proxy,
             skip_intro, skip_outro, intro_mode, intro_duration,
-            float(self.settings.get("tolerance", 0.6))
+            snap_to_shots=snap_cuts,
+            tolerance=float(self.settings.get("tolerance", 0.6))
         )
         self.queue_proxy.put(("log", f"[HARDWARE] {ThreadOptimizer.get_hardware_summary()}"))
         self.scan_worker.start()
@@ -2802,6 +2842,8 @@ class FocusApp(QMainWindow):
         export_clips_folder = self.chk_export_clips_folder.isChecked() if hasattr(self, 'chk_export_clips_folder') else False
         auto_crop_black_bars = self.chk_auto_crop.isChecked() if hasattr(self, 'chk_auto_crop') else True
         export_timeline_xml = self.chk_export_xml.isChecked() if hasattr(self, 'chk_export_xml') else True
+        audio_normalize = self.chk_audio_normalize.isChecked() if hasattr(self, 'chk_audio_normalize') else False
+        deinterlace = self.chk_deinterlace.isChecked() if hasattr(self, 'chk_deinterlace') else False
         self.render_worker = RenderWorker(
             generator_inst, self.video_path_str, selected_intervals,
             self.output_path_str, aspect_canonical, self.queue_proxy,
@@ -2811,7 +2853,9 @@ class FocusApp(QMainWindow):
             container_format=container_format,
             export_clips_folder=export_clips_folder,
             auto_crop_black_bars=auto_crop_black_bars,
-            export_timeline_xml=export_timeline_xml
+            export_timeline_xml=export_timeline_xml,
+            audio_normalize=audio_normalize,
+            deinterlace=deinterlace
         )
         self.queue_proxy.put(("log", f"[HARDWARE] {ThreadOptimizer.get_hardware_summary()}"))
         self.render_worker.start()

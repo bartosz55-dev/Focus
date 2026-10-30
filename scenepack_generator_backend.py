@@ -303,7 +303,7 @@ setup_crash_logger()
 # Initialize OpenCV OpenCL GPU Acceleration
 init_gpu_acceleration()
 
-APP_VERSION = "v2.4.2"
+APP_VERSION = "v2.4.3"
 STUDIO_AUDIO_BITRATE = "320k"
 
 
@@ -409,6 +409,30 @@ def generate_scene_standard_filename(
     return filename
 
 
+def seconds_to_smpte(seconds: float, fps: float = 24.0) -> str:
+    """Converts a duration in seconds into SMPTE timecode (HH:MM:SS:FF)."""
+    timebase_int = max(1, int(round(fps)))
+    total_frames = max(0, int(round(seconds * fps)))
+    ff = total_frames % timebase_int
+    total_sec = total_frames // timebase_int
+    ss = total_sec % 60
+    total_min = total_sec // 60
+    mm = total_min % 60
+    hh = total_min // 60
+    return f"{hh:02d}:{mm:02d}:{ss:02d}:{ff:02d}"
+
+
+def seconds_to_hms(seconds: float) -> str:
+    """Converts seconds into HH:MM:SS or MM:SS format for player chapters."""
+    total = int(max(0, seconds))
+    s = total % 60
+    m = (total // 60) % 60
+    h = total // 3600
+    if h > 0:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
 def generate_premiere_xml(
     video_path: Union[str, Path],
     intervals: List[Any],
@@ -420,32 +444,9 @@ def generate_premiere_xml(
     Generates an industry-standard Apple Final Cut Pro XML (xmeml version 4) timeline file.
     Allows video editors in Adobe Premiere Pro, DaVinci Resolve, and Final Cut Pro
     to import all cut points directly into their timeline without re-encoding.
+    Supports both single-video scenepacks and multi-episode batch intervals.
     """
     v_path = Path(video_path)
-    file_name = v_path.name
-    width = 1920
-    height = 1080
-    source_duration_frames = 100000
-
-    if v_path.exists():
-        try:
-            cap = cv2.VideoCapture(str(v_path))
-            if cap.isOpened():
-                w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-                h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                fc = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-                f_fps = cap.get(cv2.CAP_PROP_FPS)
-                if w > 0 and h > 0:
-                    width = w
-                    height = h
-                if fc > 0:
-                    source_duration_frames = fc
-                if (fps <= 0 or abs(fps - 24.0) < 0.001) and f_fps > 0:
-                    fps = f_fps
-            cap.release()
-        except Exception:
-            pass
-
     if fps <= 0:
         fps = 24.0
 
@@ -453,16 +454,62 @@ def generate_premiere_xml(
     ntsc_str = "TRUE" if any(abs(fps - target) < 0.05 for target in (23.976, 29.97, 59.94)) else "FALSE"
 
     valid_clips = []
+    unique_files: Dict[str, Dict[str, Any]] = {}
     total_seq_frames = 0
+
     for it in intervals:
-        if len(it) >= 2:
+        if len(it) >= 4 and isinstance(it[0], (str, Path)):
+            c_path = Path(it[0])
+            s_sec = float(it[1])
+            e_sec = float(it[2])
+        elif len(it) >= 2:
+            c_path = v_path
             s_sec = float(it[0])
             e_sec = float(it[1])
-            in_frame = max(0, int(round(s_sec * fps)))
-            out_frame = max(in_frame + 1, int(round(e_sec * fps)))
-            dur = out_frame - in_frame
-            valid_clips.append((in_frame, out_frame, dur))
-            total_seq_frames += dur
+        else:
+            continue
+
+        p_key = str(c_path.resolve() if c_path.exists() else c_path)
+        if p_key not in unique_files:
+            w, h, fc = 1920, 1080, 100000
+            if c_path.exists():
+                try:
+                    cap = cv2.VideoCapture(str(c_path))
+                    if cap.isOpened():
+                        cw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                        ch = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                        cfc = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                        if cw > 0 and ch > 0:
+                            w, h = cw, ch
+                        if cfc > 0:
+                            fc = cfc
+                    cap.release()
+                except Exception:
+                    pass
+
+            uri = c_path.resolve().as_uri() if c_path.exists() else c_path.as_uri()
+            pathurl = "file://localhost/" + uri[8:] if uri.startswith("file:///") else uri
+            file_id = f"file-{len(unique_files) + 1}"
+            unique_files[p_key] = {
+                "id": file_id,
+                "path": c_path,
+                "name": c_path.name,
+                "pathurl": pathurl,
+                "width": w,
+                "height": h,
+                "duration": fc
+            }
+
+        file_meta = unique_files[p_key]
+        in_frame = max(0, int(round(s_sec * fps)))
+        out_frame = max(in_frame + 1, int(round(e_sec * fps)))
+        dur = out_frame - in_frame
+        valid_clips.append((file_meta, in_frame, out_frame, dur))
+        total_seq_frames += dur
+
+    first_meta = next(iter(unique_files.values())) if unique_files else {"width": 1920, "height": 1080}
+    seq_w = first_meta["width"]
+    seq_h = first_meta["height"]
 
     xmeml = ET.Element("xmeml", version="4")
     seq = ET.SubElement(xmeml, "sequence")
@@ -479,8 +526,8 @@ def generate_premiere_xml(
 
     fmt_el = ET.SubElement(video_el, "format")
     sc_el = ET.SubElement(fmt_el, "samplecharacteristics")
-    ET.SubElement(sc_el, "width").text = str(width)
-    ET.SubElement(sc_el, "height").text = str(height)
+    ET.SubElement(sc_el, "width").text = str(seq_w)
+    ET.SubElement(sc_el, "height").text = str(seq_h)
     ET.SubElement(sc_el, "pixelaspectratio").text = "square"
     sc_rate = ET.SubElement(sc_el, "rate")
     ET.SubElement(sc_rate, "timebase").text = str(timebase_int)
@@ -490,19 +537,11 @@ def generate_premiere_xml(
     audio_el = ET.SubElement(media_el, "audio")
     a_track = ET.SubElement(audio_el, "track")
 
-    abs_p = v_path.resolve() if v_path.exists() else v_path.absolute()
-    uri = abs_p.as_uri()
-    if uri.startswith("file:///"):
-        pathurl = "file://localhost/" + uri[8:]
-    else:
-        pathurl = uri
-
     timeline_pos = 0
-    for idx, (in_frame, out_frame, clip_dur) in enumerate(valid_clips, start=1):
-        # Video clipitem
+    for idx, (f_meta, in_frame, out_frame, clip_dur) in enumerate(valid_clips, start=1):
         v_clip = ET.SubElement(v_track, "clipitem", id=f"clipitem-v{idx}")
-        ET.SubElement(v_clip, "name").text = f"{file_name} [{idx}]"
-        ET.SubElement(v_clip, "duration").text = str(source_duration_frames)
+        ET.SubElement(v_clip, "name").text = f"{f_meta['name']} [{idx}]"
+        ET.SubElement(v_clip, "duration").text = str(f_meta["duration"])
         vr = ET.SubElement(v_clip, "rate")
         ET.SubElement(vr, "timebase").text = str(timebase_int)
         ET.SubElement(vr, "ntsc").text = ntsc_str
@@ -511,23 +550,22 @@ def generate_premiere_xml(
         ET.SubElement(v_clip, "in").text = str(in_frame)
         ET.SubElement(v_clip, "out").text = str(out_frame)
 
-        vf = ET.SubElement(v_clip, "file", id="file-1")
-        ET.SubElement(vf, "name").text = file_name
-        ET.SubElement(vf, "pathurl").text = pathurl
+        vf = ET.SubElement(v_clip, "file", id=f_meta["id"])
+        ET.SubElement(vf, "name").text = f_meta["name"]
+        ET.SubElement(vf, "pathurl").text = f_meta["pathurl"]
         vfr = ET.SubElement(vf, "rate")
         ET.SubElement(vfr, "timebase").text = str(timebase_int)
         ET.SubElement(vfr, "ntsc").text = ntsc_str
-        ET.SubElement(vf, "duration").text = str(source_duration_frames)
+        ET.SubElement(vf, "duration").text = str(f_meta["duration"])
         vf_media = ET.SubElement(vf, "media")
         vf_vid = ET.SubElement(vf_media, "video")
         vf_sc = ET.SubElement(vf_vid, "samplecharacteristics")
-        ET.SubElement(vf_sc, "width").text = str(width)
-        ET.SubElement(vf_sc, "height").text = str(height)
+        ET.SubElement(vf_sc, "width").text = str(f_meta["width"])
+        ET.SubElement(vf_sc, "height").text = str(f_meta["height"])
 
-        # Audio clipitem
         a_clip = ET.SubElement(a_track, "clipitem", id=f"clipitem-a{idx}")
-        ET.SubElement(a_clip, "name").text = f"{file_name} [{idx}]"
-        ET.SubElement(a_clip, "duration").text = str(source_duration_frames)
+        ET.SubElement(a_clip, "name").text = f"{f_meta['name']} [{idx}]"
+        ET.SubElement(a_clip, "duration").text = str(f_meta["duration"])
         ar = ET.SubElement(a_clip, "rate")
         ET.SubElement(ar, "timebase").text = str(timebase_int)
         ET.SubElement(ar, "ntsc").text = ntsc_str
@@ -536,13 +574,13 @@ def generate_premiere_xml(
         ET.SubElement(a_clip, "in").text = str(in_frame)
         ET.SubElement(a_clip, "out").text = str(out_frame)
 
-        af = ET.SubElement(a_clip, "file", id="file-1")
-        ET.SubElement(af, "name").text = file_name
-        ET.SubElement(af, "pathurl").text = pathurl
+        af = ET.SubElement(a_clip, "file", id=f_meta["id"])
+        ET.SubElement(af, "name").text = f_meta["name"]
+        ET.SubElement(af, "pathurl").text = f_meta["pathurl"]
         afr = ET.SubElement(af, "rate")
         ET.SubElement(afr, "timebase").text = str(timebase_int)
         ET.SubElement(afr, "ntsc").text = ntsc_str
-        ET.SubElement(af, "duration").text = str(source_duration_frames)
+        ET.SubElement(af, "duration").text = str(f_meta["duration"])
 
         timeline_pos += clip_dur
 
@@ -555,6 +593,147 @@ def generate_premiere_xml(
     with open(out_p, "wb") as f:
         f.write(pretty_xml)
 
+    return str(out_p)
+
+
+def generate_edl(
+    video_path: Union[str, Path],
+    intervals: List[Any],
+    output_edl_path: Union[str, Path],
+    fps: float = 24.0,
+    sequence_name: Optional[str] = None
+) -> str:
+    """
+    Generates an industry-standard CMX 3600 Edit Decision List (.edl) file.
+    Compatible with DaVinci Resolve, Adobe Premiere Pro, Sony Vegas Pro, Final Cut Pro, and Avid Media Composer.
+    """
+    v_path = Path(video_path)
+    seq_title = (sequence_name or f"Focus Cuts - {v_path.stem}")[:32].upper()
+    if fps <= 0:
+        fps = 24.0
+
+    lines = [
+        f"TITLE: {seq_title}",
+        "FCM: NON-DROP FRAME",
+        ""
+    ]
+
+    timeline_sec = 0.0
+    event_idx = 1
+    for it in intervals:
+        if len(it) >= 4 and isinstance(it[0], (str, Path)):
+            clip_path = Path(it[0])
+            s_sec = float(it[1])
+            e_sec = float(it[2])
+        elif len(it) >= 2:
+            clip_path = v_path
+            s_sec = float(it[0])
+            e_sec = float(it[1])
+        else:
+            continue
+
+        dur_sec = max(0.04, e_sec - s_sec)
+        src_in = seconds_to_smpte(s_sec, fps)
+        src_out = seconds_to_smpte(e_sec, fps)
+        dst_in = seconds_to_smpte(timeline_sec, fps)
+        dst_out = seconds_to_smpte(timeline_sec + dur_sec, fps)
+        timeline_sec += dur_sec
+
+        reel_name = (clip_path.stem[:8] or "AX").upper()
+        lines.append(f"{event_idx:03d}  {reel_name:<8} V     C        {src_in} {src_out} {dst_in} {dst_out}")
+        lines.append(f"* FROM CLIP NAME: {clip_path.name}")
+        lines.append(f"{event_idx:03d}  {reel_name:<8} A     C        {src_in} {src_out} {dst_in} {dst_out}")
+        lines.append(f"* FROM CLIP NAME: {clip_path.name}")
+        lines.append("")
+        event_idx += 1
+
+    out_p = Path(output_edl_path)
+    os.makedirs(str(out_p.parent), exist_ok=True)
+    with open(out_p, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return str(out_p)
+
+
+def generate_csv_markers(
+    video_path: Union[str, Path],
+    intervals: List[Any],
+    output_csv_path: Union[str, Path],
+    fps: float = 24.0,
+    sequence_name: Optional[str] = None
+) -> str:
+    """
+    Generates a standard CSV marker list for Premiere Pro and DaVinci Resolve.
+    Allows video editors to import all character scene points directly onto their existing editing timeline.
+    """
+    v_path = Path(video_path)
+    if fps <= 0:
+        fps = 24.0
+
+    lines = ["Marker Name,Description,In,Out,Duration,Marker Type"]
+    timeline_sec = 0.0
+    for idx, it in enumerate(intervals, start=1):
+        if len(it) >= 4 and isinstance(it[0], (str, Path)):
+            clip_path = Path(it[0])
+            s_sec = float(it[1])
+            e_sec = float(it[2])
+        elif len(it) >= 2:
+            clip_path = v_path
+            s_sec = float(it[0])
+            e_sec = float(it[1])
+        else:
+            continue
+
+        dur_sec = max(0.04, e_sec - s_sec)
+        t_in = seconds_to_smpte(timeline_sec, fps)
+        t_out = seconds_to_smpte(timeline_sec + dur_sec, fps)
+        t_dur = seconds_to_smpte(dur_sec, fps)
+        timeline_sec += dur_sec
+
+        desc = f"Source: {clip_path.name} [{s_sec:.2f}s - {e_sec:.2f}s]"
+        lines.append(f'Scene {idx:03d},"{desc}",{t_in},{t_out},{t_dur},Comment')
+
+    out_p = Path(output_csv_path)
+    os.makedirs(str(out_p.parent), exist_ok=True)
+    with open(out_p, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return str(out_p)
+
+
+def generate_chapters_txt(
+    video_path: Union[str, Path],
+    intervals: List[Any],
+    output_txt_path: Union[str, Path]
+) -> str:
+    """
+    Generates a YouTube, Vimeo, and Media Player compatible chapter timestamps list.
+    Video editors and uploaders can paste this directly into video descriptions to create scrubbable chapter markers.
+    """
+    lines = []
+    timeline_sec = 0.0
+
+    for idx, it in enumerate(intervals, start=1):
+        if len(it) >= 4 and isinstance(it[0], (str, Path)):
+            clip_path = Path(it[0])
+            s_sec = float(it[1])
+            e_sec = float(it[2])
+        elif len(it) >= 2:
+            clip_path = Path(video_path)
+            s_sec = float(it[0])
+            e_sec = float(it[1])
+        else:
+            continue
+
+        dur_sec = max(0.1, e_sec - s_sec)
+        time_str = seconds_to_hms(timeline_sec)
+        dur_str = seconds_to_hms(dur_sec)
+        source_str = f" - {clip_path.stem}" if clip_path.stem != Path(video_path).stem else ""
+        lines.append(f"{time_str} Scene {idx:02d} ({dur_str}){source_str}")
+        timeline_sec += dur_sec
+
+    out_p = Path(output_txt_path)
+    os.makedirs(str(out_p.parent), exist_ok=True)
+    with open(out_p, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
     return str(out_p)
 
 
@@ -1245,6 +1424,12 @@ TRANSLATIONS = {
         "tt_auto_crop": "Analyzes sample frames to detect and remove cinematic letterbox/pillarbox black bars, delivering clean full-frame footage.",
         "export_xml_enable": "Export Premiere / DaVinci Timeline (.xml FCPXML)",
         "tt_export_xml": "Generates an industry-standard FCPXML timeline so you can drag-and-drop cuts directly into Premiere Pro or DaVinci Resolve without re-rendering.",
+        "snap_cuts_enable": "Smart Camera Cut Snapping (Snap scene boundaries to cuts)",
+        "tt_snap_cuts": "Detects shot transitions and precisely aligns scene start and end points to the nearest camera cut, eliminating awkward mid-action clips.",
+        "audio_normalize_enable": "Broadcast Loudness Normalization (ITU-R BS.1770 / EBU R128)",
+        "tt_audio_normalize": "Normalizes audio to international broadcast and streaming standard (-16 LUFS integrated, -1.5 dB True Peak), preventing deafening volume spikes across scenes.",
+        "deinterlace_enable": "Deinterlace Video (BWDIF / 1080i & DVD Footage)",
+        "tt_deinterlace": "Applies high-quality adaptive deinterlacing (bwdif) to eliminate comb-like horizontal scan lines from broadcast TV, satellite, and DVD sources.",
         "prevent_sleep_enable": "Prevent computer from sleeping during processing",
         "custom_color_btn": "Custom Color...",
         "preset_save_btn": "Save Preset...",
@@ -1410,6 +1595,12 @@ TRANSLATIONS = {
         "tt_auto_crop": "Bada klatki wideo pod kątem kinowych pasów u góry/dołu lub po bokach i automatycznie kadruje wideo do czystego kadru.",
         "export_xml_enable": "Eksportuj oś czasu Premiere / DaVinci (.xml FCPXML)",
         "tt_export_xml": "Generuje plik osi czasu FCPXML, umożliwiając bezpośrednie przeciągnięcie wyciętych scen na oś czasu Premiere Pro lub DaVinci Resolve bez ponownego kodowania.",
+        "snap_cuts_enable": "Inteligentne przyciąganie do cięć kamery (Snap to cuts)",
+        "tt_snap_cuts": "Wykrywa cięcia montażowe i precyzyjnie dociąga początki i końce scen do najbliższego cięcia kamery, eliminując ucięte ujęcia.",
+        "audio_normalize_enable": "Normalizacja głośności EBU R128 (-16 LUFS / True Peak -1.5dB)",
+        "tt_audio_normalize": "Normalizuje poziomy głośności do standardu studyjnego i streamingowego (-16 LUFS, True Peak -1.5 dB), eliminując skoki głośności między scenami.",
+        "deinterlace_enable": "Usuwanie przeplotu wideo (Deinterlacing BWDIF dla 1080i / DVD)",
+        "tt_deinterlace": "Stosuje zaawansowany deinterlacing (bwdif) usuwający poziome pasy przeplotu z nagrań telewizyjnych i płyt DVD.",
         "prevent_sleep_enable": "Blokuj uśpienie i wygaszanie komputera podczas pracy",
         "custom_color_btn": "Własny Kolor...",
         "preset_save_btn": "Zapisz Preset...",
@@ -1628,6 +1819,12 @@ TRANSLATIONS = {
         "tt_auto_crop": "フレームをサンプリングして映画の黒帯（レターボックス）を自動検出・削除し、綺麗なフルフレーム映像を出力します。",
         "export_xml_enable": "Premiere / DaVinci タイムライン出力 (.xml FCPXML)",
         "tt_export_xml": "Premiere Pro や DaVinci Resolve に再エンコードなしで直接インポート可能な FCPXML タイムラインを生成します。",
+        "snap_cuts_enable": "スマートカットスナップ (カメラの切り替わりに吸着)",
+        "tt_snap_cuts": "ショットの切り替わりを検出し、シーンの始点と終点を最寄りのカットに正確に吸着させます。",
+        "audio_normalize_enable": "ラウドネス正規化 (ITU-R BS.1770 / EBU R128 -16 LUFS)",
+        "tt_audio_normalize": "国際放送基準 (-16 LUFS, True Peak -1.5dB) に音量を正規化し、シーン間の音量差を解消します。",
+        "deinterlace_enable": "インターレース解除 (BWDIF / 1080i & DVD映像)",
+        "tt_deinterlace": "放送波やDVD映像特有のインターレース縞模様を高品質(bwdif)で解除し、滑らかな映像を出力します。",
         "colors": ["赤", "オレンジ", "黄色", "緑", "青", "インディゴ", "紫", "ピンク"],
 "tt_pad_before": "検出された顔の前に余分な秒数を追加します。",
         "tt_pad_after": "検出された顔の後ろに余分な秒数を追加します。",
@@ -1668,6 +1865,12 @@ def get_changelog_text(lang_name: str = "English") -> str:
     if lang_name in ("Polski", "Polish"):
         return (
             f"=== Historia Wersji i Zmiany Projektu Focus ({APP_VERSION}) ===\n\n"
+            "• v2.4.3 (Pakiet Osi Czasu NLE, Normalizacja Głośności EBU R128 i Dociąganie do Cięć Kamery):\n"
+            "  - [UNIWERSALNY PAKIET NLE] Dodano automatyczny eksport osi czasu w 4 profesjonalnych standardach: Apple FCPXML (.xml dla Premiere Pro i DaVinci Resolve), CMX 3600 EDL (.edl dla Avid i Sony Vegas), Znaczniki Osi Czasu CSV (_markers.csv dla importu markerów w DaVinci i Premiere) oraz Znaczniki Rozdziałów (_chapters.txt dla YouTube i Vimeo).\n"
+            "  - [NORMALIZACJA DŹWIĘKU EBU R128] Wdrożono profesjonalną normalizację głośności zgodną ze standardem ITU-R BS.1770-4 / EBU R128 (-16 LUFS integrated, -1.5 dB True Peak), eliminującą gwałtowne skoki poziomu dźwięku między ujęciami.\n"
+            "  - [DOCIĄGANIE DO CIĘĆ KAMERY] Wprowadzono inteligentne przyciąganie granic scen do cięć montażowych kamery (Smart Cut Snapping), eliminujące ucięte klatki postaci nawet przy wyłączonym VAD.\n"
+            "  - [DEINTERLACING BWDIF] Dodano silnik adaptacyjnego usuwania przeplotu (bwdif) dla materiałów telewizyjnych 1080i oraz zgrywek z płyt DVD.\n"
+            "  - [PRECYZJA KLATKAŻU 23.976/29.97/59.94] Wyeliminowano mikro-szarpania podwójnych klatek przy 23.976 fps dzięki zachowaniu precyzyjnych ułamków częstotliwości klatek oraz dodano opcję wymuszonego klatkażu eksportu.\n\n"
             "• v2.4.2 (Wielowątkowe Przetwarzanie Klatek, Szybki Skok w Wideo i Optymalizacja Czcionek):\n"
             "  - [PRZETWARZANIE RÓWNOLEGŁE] Przeniesiono skalowanie klatek w dół oraz konwersję barw z pojedynczego wątku odczytu wideo do równoległych wątków puli roboczej, eliminując wąskie gardło CPU.\n"
             "  - [SZYBKI SKOK NA KLATKACH] Wprowadzono bezpośrednie przestawianie klatek kluczowych przy omijaniu intro, outro oraz dużych luk (>60 klatek) zamiast tysięcy sekwencyjnych pobrań.\n"
@@ -1971,6 +2174,12 @@ def get_changelog_text(lang_name: str = "English") -> str:
     else:
         return (
             f"=== Focus Project Changelog & Version History ({APP_VERSION}) ===\n\n"
+            "• v2.4.3 (Universal NLE Timeline Suite, EBU R128 Loudness Normalization & Camera Cut Snapping):\n"
+            "  - [UNIVERSAL NLE SUITE] Automated timeline export across 4 industry standards: Apple FCPXML (.xml for Premiere Pro & DaVinci Resolve), CMX 3600 EDL (.edl for Avid & Vegas), CSV Timeline Markers (_markers.csv for instant marker import in Resolve & Premiere), and YouTube/Vimeo Chapters (_chapters.txt).\n"
+            "  - [EBU R128 AUDIO NORMALIZATION] Integrated broadcast-compliant loudness normalization (ITU-R BS.1770-4 / EBU R128 targeting -16 LUFS integrated, -1.5 dB True Peak) to balance dialogue volume across disparate scenes.\n"
+            "  - [SMART CAMERA CUT SNAPPING] Precise boundary alignment to camera shot transitions (Smart Cut Snapping), preventing awkward mid-movement cuts even when voice activity detection is disabled.\n"
+            "  - [ADAPTIVE BWDIF DEINTERLACING] Integrated motion-adaptive deinterlacing (bwdif) for broadcast TV (1080i) and DVD rips, removing comb artifact scan lines.\n"
+            "  - [EXACT FRACTIONAL FRAMERATE CONFORMANCE] Preserved native fractional rates (23.976 / 29.97 / 59.94 fps) to eliminate duplicate frame micro-stutters, with optional custom framerate conform.\n\n"
             "• v2.4.2 (Multi-core Frame Preprocessing, Fast-Seek Navigation & Font Stack Cleanup):\n"
             "  - [PARALLEL PREPROCESSING] Offloaded frame resizing and color space conversions from the single-threaded video decode loop into worker threads, distributing resize overhead across all cores.\n"
             "  - [FAST-SEEK NAVIGATION] Direct keyframe seeking across skipped intros, outros, and detection gaps over 60 frames, eliminating thousands of sequential grab calls.\n"
@@ -4026,7 +4235,11 @@ class ScenePackGenerator:
         container_format: str = "auto",
         export_clips_folder: bool = False,
         auto_crop_black_bars: bool = True,
-        export_timeline_xml: bool = True
+        export_timeline_xml: bool = True,
+        audio_normalize: bool = False,
+        deinterlace: bool = False,
+        export_fps: Optional[float] = None,
+        **kwargs: Any
     ):
         if not intervals:
             logging.warning("No scenes to extract.")
@@ -4072,6 +4285,9 @@ class ScenePackGenerator:
                 "audio_track": audio_track_index,
                 "export_xml": export_timeline_xml,
                 "export_clips_folder": export_clips_folder,
+                "audio_normalize": audio_normalize,
+                "deinterlace": deinterlace,
+                "export_fps": export_fps
             }
             SystemTelemetry.log_system_telemetry(target_path=output_path.parent, session_config=render_cfg, queue=getattr(self, "log_queue", None))
             logging.info(f"Extracting scenes in parallel via FFmpeg (codec: {codec}, format: {target_ext}, audio track: {audio_track_index})...")
@@ -4116,7 +4332,20 @@ class ScenePackGenerator:
                 duration = end - start
 
                 src_fps = self._get_video_fps(src_video)
-                fps_tag = f",fps={src_fps:.3f}" if (src_fps > 0 and abs(src_fps - 24.0) > 0.05) else ",fps=24"
+                target_fps = float(export_fps) if (export_fps is not None and export_fps > 0) else (src_fps if src_fps > 0 else 24.0)
+                if abs(target_fps - 23.976) < 0.01:
+                    fps_tag = ",fps=24000/1001"
+                elif abs(target_fps - 29.97) < 0.01:
+                    fps_tag = ",fps=30000/1001"
+                elif abs(target_fps - 59.94) < 0.02:
+                    fps_tag = ",fps=60000/1001"
+                elif abs(target_fps - round(target_fps)) < 0.001:
+                    fps_tag = f",fps={int(round(target_fps))}"
+                else:
+                    fps_tag = f",fps={target_fps:.3f}"
+
+                # Deinterlacing filter for raw TV/DVD footage
+                deint_filter = "bwdif=mode=0:parity=-1:deint=1," if deinterlace else ""
 
                 # Check for HDR Wide Color Gamut in source video
                 color_meta = self._probe_color_metadata(src_video)
@@ -4130,12 +4359,12 @@ class ScenePackGenerator:
                     if detected_crop:
                         crop_filter = f"{detected_crop},"
 
-                vf_filter = f"{hdr_tonemap}{crop_filter}setpts=PTS-STARTPTS{fps_tag}"
+                vf_filter = f"{deint_filter}{hdr_tonemap}{crop_filter}setpts=PTS-STARTPTS{fps_tag}"
                 aspect_lower = aspect_ratio.lower()
                 if "9:16" in aspect_ratio and ("vert" in aspect_lower or "auto" in aspect_lower or "pion" in aspect_lower or "vertical" in aspect_lower):
-                    vf_filter = f"{hdr_tonemap}crop='ceil(ih*9/32)*2':'ceil(ih/2)*2':'max(0,min(iw-ceil(ih*9/32)*2,floor(iw*{avg_x}-ceil(ih*9/32))))':0,setpts=PTS-STARTPTS{fps_tag}"
+                    vf_filter = f"{deint_filter}{hdr_tonemap}crop='ceil(ih*9/32)*2':'ceil(ih/2)*2':'max(0,min(iw-ceil(ih*9/32)*2,floor(iw*{avg_x}-ceil(ih*9/32))))':0,setpts=PTS-STARTPTS{fps_tag}"
                 elif "9:16" in aspect_ratio and ("blur" in aspect_lower or "rozm" in aspect_lower or "tł" in aspect_lower or "background" in aspect_lower):
-                    vf_filter = f"[0:v]{hdr_tonemap}split=2[fg][bg];[bg]scale='ceil(ih*9/32)*2':'ceil(ih/2)*2':force_original_aspect_ratio=increase,crop='ceil(ih*9/32)*2':'ceil(ih/2)*2',boxblur=20:20[bg2];[fg]scale='ceil(ih*9/32)*2':'ceil(ih/2)*2':force_original_aspect_ratio=decrease[fg2];[bg2][fg2]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2,setpts=PTS-STARTPTS{fps_tag}"
+                    vf_filter = f"[0:v]{deint_filter}{hdr_tonemap}split=2[fg][bg];[bg]scale='ceil(ih*9/32)*2':'ceil(ih/2)*2':force_original_aspect_ratio=increase,crop='ceil(ih*9/32)*2':'ceil(ih/2)*2',boxblur=20:20[bg2];[fg]scale='ceil(ih*9/32)*2':'ceil(ih/2)*2':force_original_aspect_ratio=decrease[fg2];[bg2][fg2]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2,setpts=PTS-STARTPTS{fps_tag}"
 
                 hwaccel_flags = self._get_hwaccel_args()
                 cmd = [
@@ -4246,10 +4475,16 @@ class ScenePackGenerator:
                         continue
                     clean_extra_args.append(arg)
 
+                # Audio filter chain with EBU R128 loudness normalization option
+                audio_filter_chain = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,aresample=async=1"
+                if audio_normalize:
+                    audio_filter_chain += ",loudnorm=I=-16:TP=-1.5:LRA=11"
+                audio_filter_chain += ",apad"
+
                 cmd.extend([
                     '-map', '0:v:0',
                 ] + audio_map_args + [
-                    '-af', 'aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,aresample=async=1,apad',
+                    '-af', audio_filter_chain,
                     '-c:v', codec,
                 ] + clean_extra_args + rate_control_args + [
                     '-g', '24',
@@ -4381,25 +4616,55 @@ class ScenePackGenerator:
                 if hasattr(self, "log_queue") and self.log_queue:
                     self.log_queue.put(("log", f"Exported individual scene clips folder: {clips_dir.name}"))
 
-            # Export Timeline XML for Premiere Pro / DaVinci Resolve
+            # Export Universal Timeline & Marker Suite for Premiere Pro, DaVinci Resolve, Avid, and YouTube
             if export_timeline_xml:
                 try:
-                    xml_path = output_path.with_suffix(".xml")
-                    raw_intervals = [(float(it[1] if len(it) >= 4 else it[0]), float(it[2] if len(it) >= 4 else it[1])) for it in intervals]
                     ref_src = Path(video_path) if video_path else (Path(intervals[0][0]) if intervals and isinstance(intervals[0][0], (str, Path)) else output_path)
-                    xml_fps = self._get_video_fps(ref_src)
+                    xml_fps = float(export_fps) if (export_fps is not None and export_fps > 0) else self._get_video_fps(ref_src)
+
+                    # 1. Final Cut Pro XML (Premiere Pro, DaVinci Resolve, FCP)
+                    xml_path = output_path.with_suffix(".xml")
                     generate_premiere_xml(
                         video_path=ref_src,
-                        intervals=raw_intervals,
+                        intervals=intervals,
                         output_xml_path=xml_path,
                         fps=xml_fps,
                         sequence_name=output_path.stem
                     )
-                    logging.info(f"Exported Premiere Pro / DaVinci XML timeline to: {xml_path.name}")
+
+                    # 2. CMX 3600 EDL (Universal NLEs: DaVinci, Premiere, Vegas, Avid)
+                    edl_path = output_path.with_suffix(".edl")
+                    generate_edl(
+                        video_path=ref_src,
+                        intervals=intervals,
+                        output_edl_path=edl_path,
+                        fps=xml_fps,
+                        sequence_name=output_path.stem
+                    )
+
+                    # 3. CSV Timeline Markers (Premiere Pro & DaVinci Resolve marker import)
+                    csv_path = output_path.parent / f"{output_path.stem}_markers.csv"
+                    generate_csv_markers(
+                        video_path=ref_src,
+                        intervals=intervals,
+                        output_csv_path=csv_path,
+                        fps=xml_fps,
+                        sequence_name=output_path.stem
+                    )
+
+                    # 4. YouTube & Player Chapter Timestamps
+                    chap_path = output_path.parent / f"{output_path.stem}_chapters.txt"
+                    generate_chapters_txt(
+                        video_path=ref_src,
+                        intervals=intervals,
+                        output_txt_path=chap_path
+                    )
+
+                    logging.info(f"Exported Timeline Suite: XML ({xml_path.name}), EDL ({edl_path.name}), Markers ({csv_path.name}), Chapters ({chap_path.name})")
                     if hasattr(self, "log_queue") and self.log_queue:
-                        self.log_queue.put(("log", f"Exported Premiere/DaVinci Timeline XML: {xml_path.name}"))
+                        self.log_queue.put(("log", f"Exported Universal Editing Suite: XML, EDL, CSV Markers & Chapters for '{output_path.stem}'"))
                 except Exception as e:
-                    logging.warning(f"Failed to generate timeline XML: {e}")
+                    logging.warning(f"Failed to generate timeline suite: {e}")
 
             # Export Scenepack Spec & Compatibility Report ({stem}_info.txt)
             try:
@@ -4481,6 +4746,7 @@ class ScenePackGenerator:
         skip_outro: bool = False,
         intro_mode: str = "Auto Chapters",
         intro_duration: float = 90.0,
+        snap_to_shots: bool = True,
         tolerance: Optional[float] = None,
         vad_buffer_ms: Optional[int] = None,
         **kwargs: Any
@@ -4553,7 +4819,7 @@ class ScenePackGenerator:
                 continue
 
             scene_cuts = []
-            if vad_enabled or kwargs.get("snap_to_shots", False):
+            if vad_enabled or snap_to_shots:
                 logging.info(f"[{v_path.name}] Detecting shot boundaries for scene snapping...")
                 scene_cuts = self._detect_scene_cuts(v_path)
 
@@ -4656,22 +4922,35 @@ class ScenePackGenerator:
                     else:
                         logging.warning(f"[{v_path.name}] Failed to build Target Voice Print. Skipping speaker verification.")
 
-            snapped_intervals = []
-            for item in intervals:
-                start, end = item[0], item[1]
-                avg_x = item[2] if len(item) > 2 else 0.5
-                new_start, new_end = start, end
-                nearest_start_cut = next((c for c in scene_cuts if abs(c - start) <= 0.8), None)
-                if nearest_start_cut is not None:
-                    new_start = nearest_start_cut
+            if snap_to_shots and scene_cuts:
+                snapped_intervals = []
+                for item in intervals:
+                    start, end = item[0], item[1]
+                    avg_x = item[2] if len(item) > 2 else 0.5
+                    new_start, new_end = start, end
+                    nearest_start_cut = next((c for c in scene_cuts if abs(c - start) <= 0.8), None)
+                    if nearest_start_cut is not None:
+                        new_start = nearest_start_cut
 
-                nearest_end_cut = next((c for c in scene_cuts if abs(c - end) <= 0.8), None)
-                if nearest_end_cut is not None:
-                    new_end = nearest_end_cut
+                    nearest_end_cut = next((c for c in scene_cuts if abs(c - end) <= 0.8), None)
+                    if nearest_end_cut is not None:
+                        new_end = nearest_end_cut
 
-                if new_end > new_start + 0.1:
-                    snapped_intervals.append((new_start, new_end, avg_x))
-            intervals = snapped_intervals
+                    if new_end > new_start + 0.1:
+                        snapped_intervals.append((new_start, new_end, avg_x))
+
+                # Merge any overlapping intervals resulting from cut snapping
+                merged_snapped: List[Tuple[float, float, float]] = []
+                for s, e, ax in sorted(snapped_intervals, key=lambda x: x[0]):
+                    if not merged_snapped:
+                        merged_snapped.append((s, e, ax))
+                    else:
+                        ps, pe, pax = merged_snapped[-1]
+                        if s <= pe:
+                            merged_snapped[-1] = (ps, max(pe, e), (pax + ax) / 2.0)
+                        else:
+                            merged_snapped.append((s, e, ax))
+                intervals = merged_snapped
 
             for item in intervals:
                 start, end = item[0], item[1]
@@ -4733,10 +5012,14 @@ class ScenePackGenerator:
         skip_outro: bool = False,
         intro_mode: str = "Auto Chapters",
         intro_duration: float = 90.0,
+        snap_to_shots: bool = True,
         tolerance: Optional[float] = None,
         export_clips_folder: bool = False,
         auto_crop_black_bars: bool = True,
         export_timeline_xml: bool = True,
+        audio_normalize: bool = False,
+        deinterlace: bool = False,
+        export_fps: Optional[float] = None,
         **kwargs: Any
     ):
         """
@@ -4763,6 +5046,7 @@ class ScenePackGenerator:
                 skip_outro=skip_outro,
                 intro_mode=intro_mode,
                 intro_duration=intro_duration,
+                snap_to_shots=snap_to_shots,
                 tolerance=tolerance
             )
         except ValueError as e:
@@ -4788,5 +5072,8 @@ class ScenePackGenerator:
             container_format=container_format,
             export_clips_folder=export_clips_folder,
             auto_crop_black_bars=auto_crop_black_bars,
-            export_timeline_xml=export_timeline_xml
+            export_timeline_xml=export_timeline_xml,
+            audio_normalize=audio_normalize,
+            deinterlace=deinterlace,
+            export_fps=export_fps
         )

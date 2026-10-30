@@ -108,7 +108,7 @@ class ScanWorker(QThread):
                  mode: str, queue_proxy: QtQueueProxy,
                  skip_intro: bool = False, skip_outro: bool = False,
                  intro_mode: str = "Auto Chapters", intro_duration: float = 90.0,
-                 tolerance: float = 0.6):
+                 snap_to_shots: bool = True, tolerance: float = 0.6):
         super().__init__()
         self.generator_cls = generator_cls
         self.video_path = video_path
@@ -128,6 +128,7 @@ class ScanWorker(QThread):
         self.skip_outro = skip_outro
         self.intro_mode = intro_mode
         self.intro_duration = intro_duration
+        self.snap_to_shots = snap_to_shots
         self.tolerance = tolerance
         self.generator_instance = None
         self.is_cancelled = False
@@ -158,6 +159,7 @@ class ScanWorker(QThread):
                 skip_outro=self.skip_outro,
                 intro_mode=self.intro_mode,
                 intro_duration=self.intro_duration,
+                snap_to_shots=self.snap_to_shots,
                 tolerance=self.tolerance,
             )
             logging.info(f"Finished Scanning! Found {len(scanned_intervals)} clips. Generating thumbnails...")
@@ -233,7 +235,8 @@ class RenderWorker(QThread):
     def __init__(self, generator_instance, video_path: str, intervals: List[Any],
                  output_path: str, aspect_ratio: str, queue_proxy: QtQueueProxy, audio_track_index: int = 0, export_quality: str = "Medium",
                  video_codec: str = "auto", container_format: str = "auto",
-                 export_clips_folder: bool = False, auto_crop_black_bars: bool = True, export_timeline_xml: bool = True):
+                 export_clips_folder: bool = False, auto_crop_black_bars: bool = True, export_timeline_xml: bool = True,
+                 audio_normalize: bool = False, deinterlace: bool = False, export_fps: Optional[float] = None):
         super().__init__()
         self.generator_instance = generator_instance
         self.video_path = video_path
@@ -248,6 +251,9 @@ class RenderWorker(QThread):
         self.export_clips_folder = export_clips_folder
         self.auto_crop_black_bars = auto_crop_black_bars
         self.export_timeline_xml = export_timeline_xml
+        self.audio_normalize = audio_normalize
+        self.deinterlace = deinterlace
+        self.export_fps = export_fps
 
     def cancel(self):
         if hasattr(self, 'generator_instance') and self.generator_instance and hasattr(self.generator_instance, 'cancel'):
@@ -263,7 +269,10 @@ class RenderWorker(QThread):
                 container_format=self.container_format,
                 export_clips_folder=self.export_clips_folder,
                 auto_crop_black_bars=self.auto_crop_black_bars,
-                export_timeline_xml=self.export_timeline_xml
+                export_timeline_xml=self.export_timeline_xml,
+                audio_normalize=self.audio_normalize,
+                deinterlace=self.deinterlace,
+                export_fps=self.export_fps
             )
             self.queue_proxy.put(("progress", 1.0, "Render Complete!"))
             self.queue_proxy.put(("render_complete", str(self.output_path)))

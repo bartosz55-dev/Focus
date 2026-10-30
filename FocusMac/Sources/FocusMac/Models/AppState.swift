@@ -108,9 +108,9 @@ public enum SettingsSubTab: String, CaseIterable, Identifiable, Sendable {
 
 @MainActor
 public final class AppState: ObservableObject {
-    public static let appVersion: String = "v2.4.2"
-    public static let appVersionShort: String = "2.4.2"
-    public static let appBuild: String = "242"
+    public static let appVersion: String = "v2.4.3"
+    public static let appVersionShort: String = "2.4.3"
+    public static let appBuild: String = "243"
 
     // Media selections
     @Published public var selectedVideoURLs: [URL] = []
@@ -588,6 +588,12 @@ public final class AppState: ObservableObject {
             args.append("--export-xml")
         } else {
             args.append("--no-export-xml")
+        }
+        if settings.audioNormalize {
+            args.append("--normalize-audio")
+        }
+        if settings.deinterlace {
+            args.append("--deinterlace")
         }
         if settings.preventSleep {
             args.append("--prevent-sleep")

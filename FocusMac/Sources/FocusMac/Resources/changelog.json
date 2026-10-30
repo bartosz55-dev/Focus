@@ -1,6 +1,18 @@
 {
   "en": [
     {
+      "version": "v2.4.3",
+      "date": "2026-10-30",
+      "title": "Universal NLE timeline suite, EBU R128 loudness normalization and camera cut snapping",
+      "points": [
+        "Exported full timeline suite: Apple FCPXML (.xml for Premiere and DaVinci Resolve), CMX 3600 EDL (.edl for Avid and Vegas), CSV timeline markers (_markers.csv for marker import), and YouTube chapter timestamps.",
+        "Added ITU-R BS.1770-4 and EBU R128 broadcast loudness normalization (-16 LUFS integrated, -1.5 dB True Peak) for consistent dialogue levels across disparate source scenes.",
+        "Introduced smart camera cut snapping to align clip boundaries to shot transitions even when voice activity detection is turned off.",
+        "Integrated motion-adaptive bwdif deinterlacer for 1080i TV broadcasts and DVD rips.",
+        "Preserved exact fractional framerates (23.976, 29.97, 59.94 fps) to eliminate duplicate frame micro-stutters, with optional custom framerate conform."
+      ]
+    },
+    {
       "version": "v2.4.2",
       "date": "2026-10-14",
       "title": "Multi-core Frame Preprocessing, Fast-Seek Navigation & Font Stack Cleanup",
@@ -950,6 +962,18 @@
     }
   ],
   "pl": [
+    {
+      "version": "v2.4.3",
+      "date": "2026-10-30",
+      "title": "Uniwersalny pakiet osi czasu NLE, normalizacja głośności EBU R128 i dociąganie do cięć kamery",
+      "points": [
+        "Wdrożono eksport osi czasu w 4 formatach: Apple FCPXML (.xml dla Premiere i DaVinci Resolve), CMX 3600 EDL (.edl dla Avid i Vegas), znaczniki osi czasu CSV (_markers.csv dla importu markerów w DaVinci i Premiere) oraz znaczniki rozdziałów YouTube.",
+        "Dodano profesjonalną normalizację głośności zgodną ze standardem ITU-R BS.1770-4 / EBU R128 (-16 LUFS, True Peak -1.5 dB) wyrównującą poziom audio między różnymi scenami.",
+        "Wprowadzono inteligentne przyciąganie granic scen do cięć montażowych kamery (Smart Cut Snapping), eliminujące ucięte klatki postaci nawet przy wyłączonym VAD.",
+        "Dodano adaptacyjny deinterlacer bwdif dla materiałów telewizyjnych 1080i oraz zgrywek z płyt DVD.",
+        "Wyeliminowano mikro-szarpania podwójnych klatek przy 23.976 fps dzięki zachowaniu precyzyjnych ułamków częstotliwości klatek oraz dodano opcję wymuszonego klatkażu eksportu."
+      ]
+    },
     {
       "version": "v2.4.2",
       "date": "2026-10-14",

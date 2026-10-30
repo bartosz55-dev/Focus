@@ -153,6 +153,9 @@ def main():
     parser.add_argument("--no-export-xml", dest="export_xml", action="store_false", help="Disable timeline XML export.")
     parser.add_argument("--snap-cuts", action="store_true", default=True, help="Snap clip boundaries to camera shot cuts.")
     parser.add_argument("--no-snap-cuts", dest="snap_cuts", action="store_false", help="Disable shot boundary snapping.")
+    parser.add_argument("--normalize-audio", action="store_true", default=False, help="Normalize audio to ITU-R BS.1770 / EBU R128 (-16 LUFS, True Peak -1.5 dB).")
+    parser.add_argument("--deinterlace", action="store_true", default=False, help="Apply motion-adaptive bwdif deinterlacing for 1080i/DVD footage.")
+    parser.add_argument("--fps", type=float, default=None, help="Conform output framerate (e.g. 23.976, 24, 29.97, 60).")
     parser.add_argument("--prevent-sleep", action="store_true", default=False, help="Inhibit system & display sleep during processing.")
     parser.add_argument("--threads", type=int, default=None, help="Number of worker threads (default: None for auto-tuned detection).")
 
@@ -210,6 +213,9 @@ def main():
             "skip_outro": args.skip_outro,
             "export_clips_folder": args.export_clips_folder,
             "export_xml": args.export_xml,
+            "audio_normalize": args.normalize_audio,
+            "deinterlace": args.deinterlace,
+            "fps": args.fps,
         }
         for bline in SystemTelemetry.format_session_banner(session_config):
             logging.info(bline)
@@ -252,7 +258,10 @@ def main():
                 container_format=args.container,
                 export_clips_folder=args.export_clips_folder,
                 auto_crop_black_bars=not args.no_crop_black_bars,
-                export_timeline_xml=args.export_xml
+                export_timeline_xml=args.export_xml,
+                audio_normalize=args.normalize_audio,
+                deinterlace=args.deinterlace,
+                export_fps=args.fps
             )
             if args.json_stream:
                 print(json.dumps({"type": "render_complete", "output": str(output_path)}))
@@ -362,7 +371,10 @@ def main():
                 export_clips_folder=args.export_clips_folder,
                 auto_crop_black_bars=not args.no_crop_black_bars,
                 export_timeline_xml=args.export_xml,
-                snap_to_shots=args.snap_cuts
+                snap_to_shots=args.snap_cuts,
+                audio_normalize=args.normalize_audio,
+                deinterlace=args.deinterlace,
+                export_fps=args.fps
             )
     except Exception as e:
         logging.error(f"Scenepack processing failed: {str(e)}")

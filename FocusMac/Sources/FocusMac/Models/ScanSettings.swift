@@ -154,6 +154,8 @@ public struct ScanSettings: Codable, Sendable {
     public var exportClipsFolder: Bool = false
     public var exportXml: Bool = false
     public var snapCuts: Bool = true
+    public var audioNormalize: Bool = false
+    public var deinterlace: Bool = false
     public var preventSleep: Bool = true
     public var tolerance: Double = 0.6
 
