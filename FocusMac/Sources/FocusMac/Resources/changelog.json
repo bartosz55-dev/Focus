@@ -1,6 +1,16 @@
 {
   "en": [
     {
+      "version": "v2.4.5",
+      "date": "2026-12-22",
+      "title": "Faster rendering and MKV timing fix",
+      "points": [
+        "Rendering is faster: sound is compressed while the clips render, so joining only copies it. Picture and sound are unchanged.",
+        "Black bar detection stops as soon as bars are ruled out, and several episodes are examined at the same time.",
+        "MKV export with FFmpeg 6, the version in the DMG, writes correct frame times. In v2.4.4 the video came out many times too long."
+      ]
+    },
+    {
       "version": "v2.4.4",
       "date": "2026-12-22",
       "title": "Reliability release: crashes, cancelling, sync and export accuracy",
@@ -981,6 +991,16 @@
     }
   ],
   "pl": [
+    {
+      "version": "v2.4.5",
+      "date": "2026-12-22",
+      "title": "Szybszy render i poprawka czasu w MKV",
+      "points": [
+        "Render jest szybszy: dźwięk jest kompresowany podczas renderowania klipów, więc przy łączeniu wystarczy go skopiować. Obraz i dźwięk się nie zmieniły.",
+        "Wykrywanie czarnych pasów kończy się, gdy tylko wiadomo, że ich nie ma, a kilka odcinków jest badanych jednocześnie.",
+        "Eksport do MKV z FFmpeg 6, czyli wersją z paczki DMG, zapisuje poprawne czasy klatek. W v2.4.4 film wychodził wielokrotnie za długi."
+      ]
+    },
     {
       "version": "v2.4.4",
       "date": "2026-12-22",

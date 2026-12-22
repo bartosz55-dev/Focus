@@ -23,6 +23,7 @@ import scenepack_generator_backend as backend
 from scenepack_generator_backend import OperationCancelled, ScenePackGenerator
 
 CLI = Path(backend.__file__).with_name("scenepack_generator.py")
+BUNDLED_FFMPEG = CLI.parent / ".bin_cache" / "ffmpeg_static"  # older than most installed ones; shipped in the DMG
 HAS_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
 
 
@@ -80,8 +81,11 @@ class TestRealRendering(unittest.TestCase):
 
     def test_joined_clips_have_no_gaps_and_equally_long_sound(self):
         intervals = [(0.31 + i * 0.7, 0.31 + i * 0.7 + 0.5, 0.5) for i in range(12)]
-        for name in ("cadence.mp4", "cadence.mkv"):
-            with self.subTest(name):
+        installed = self.generator.ffmpeg_path
+        binaries = [installed] + ([BUNDLED_FFMPEG] if BUNDLED_FFMPEG.exists() else [])
+        for binary, name in [(binary, name) for binary in binaries for name in ("cadence.mp4", "cadence.mkv")]:
+            with self.subTest(name, ffmpeg=str(binary)):
+                self.generator.ffmpeg_path = binary
                 out = self.render(name, intervals)
                 times = frame_times(out)
                 steps = np.diff(times)
@@ -89,7 +93,24 @@ class TestRealRendering(unittest.TestCase):
                 self.assertLess(np.abs(steps - 1001 / 24000).max(), 0.0011)
                 samples = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), "-map", "0:a:0", "-ac", "1", "-f", "s16le", "-"],
                                          capture_output=True).stdout
-                self.assertAlmostEqual(len(samples) / 2 / 48000, 144 * 1001 / 24000, delta=0.03)
+                # FFmpeg 6 also plays the encoder's padding at the very end, less than two AAC frames
+                self.assertAlmostEqual(len(samples) / 2 / 48000, 144 * 1001 / 24000, delta=0.03 if binary == installed else 0.043)
+
+    def test_broken_sound_encoder_is_reported_and_leaves_nothing_behind(self):
+        with patch.object(backend, "STUDIO_AUDIO_BITRATE", "nonsense"):
+            with self.assertRaisesRegex(RuntimeError, "Encoding the sound failed"):
+                self.render("no_sound.mp4", [(1.0, 2.0, 0.5), (3.0, 4.0, 0.5)])
+        self.assertFalse((self.dir / "no_sound.mp4").exists())
+        self.assertEqual(list(self.dir.glob("scenepack_tmp_*")), [])
+
+    def test_black_bars_missing_from_one_sample_are_not_cropped(self):
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x240:r=24:d=10", "-vf",
+               "drawbox=y=0:h=40:c=black:t=fill:enable='lt(t,8)',drawbox=y=200:h=40:c=black:t=fill:enable='lt(t,8)'",
+               "-c:v", "libx264", "-preset", "ultrafast", self.dir / "bars_until_8s.mp4")
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x240:r=24:d=10", "-vf", "drawbox=y=0:h=40:c=black:t=fill,drawbox=y=200:h=40:c=black:t=fill",
+               "-c:v", "libx264", "-preset", "ultrafast", self.dir / "bars.mp4")
+        self.assertEqual(self.generator._detect_letterbox_crop(self.dir / "bars_until_8s.mp4"), "")
+        self.assertIn(":160:", self.generator._detect_letterbox_crop(self.dir / "bars.mp4"))
 
     def test_blurred_background_contains_only_the_vertical_picture(self):
         out = self.render("blur.mp4", [(1.0, 2.0, 0.5)], aspect_ratio="9:16 Blurred Background")

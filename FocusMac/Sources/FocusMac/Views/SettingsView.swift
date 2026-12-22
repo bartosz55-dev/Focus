@@ -859,6 +859,16 @@ private func loadAllChangelog(lang: String) -> [ChangelogItem] {
 
 private let fallbackChangelogEntries: [ChangelogItem] = [
     ChangelogItem(
+        version: "v2.4.5",
+        date: "2026-12-22",
+        title: "Faster rendering and MKV timing fix",
+        points: [
+            "Rendering is faster: sound is compressed while the clips render, so joining only copies it. Picture and sound are unchanged.",
+            "Black bar detection stops as soon as bars are ruled out, and several episodes are examined at the same time.",
+            "MKV export with FFmpeg 6, the version in the DMG, writes correct frame times. In v2.4.4 the video came out many times too long."
+        ]
+    ),
+    ChangelogItem(
         version: "v2.4.4",
         date: "2026-12-22",
         title: "Reliability release: crashes, cancelling, sync and export accuracy",

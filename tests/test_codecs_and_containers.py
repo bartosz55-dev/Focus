@@ -20,6 +20,8 @@ def fake_ffmpeg(cmd, *args, **kwargs):
     """Stands in for FFmpeg: succeeds and leaves the output file behind, as the real one does."""
     if Path(str(cmd[-1])).suffix in (".mov", ".mp4", ".mkv"):
         Path(str(cmd[-1])).write_bytes(b"video")
+    for samples in (Path(str(arg)) for arg in cmd if str(arg).endswith(".raw")):
+        samples.write_bytes(bytes(48000))
     return MagicMock(returncode=0, stdout="", stderr="")
 
 

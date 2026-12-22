@@ -381,7 +381,7 @@ setup_crash_logger()
 # Initialize OpenCV OpenCL GPU Acceleration
 init_gpu_acceleration()
 
-APP_VERSION = "v2.4.4"
+APP_VERSION = "v2.4.5"
 STUDIO_AUDIO_BITRATE = "320k"
 
 
@@ -1891,6 +1891,10 @@ def get_changelog_text(lang_name: str = "English") -> str:
     if lang_name in ("Polski", "Polish"):
         return (
             f"=== Historia Wersji i Zmiany Projektu Focus ({APP_VERSION}) ===\n\n"
+            "• v2.4.5 (Szybszy render i poprawka czasu w MKV):\n"
+            "  - Render jest szybszy: dźwięk jest kompresowany podczas renderowania klipów, więc przy łączeniu wystarczy go skopiować. Obraz i dźwięk się nie zmieniły.\n"
+            "  - Wykrywanie czarnych pasów kończy się, gdy tylko wiadomo, że ich nie ma, a kilka odcinków jest badanych jednocześnie.\n"
+            "  - Eksport do MKV z FFmpeg 6, czyli wersją z paczki DMG, zapisuje poprawne czasy klatek. W v2.4.4 film wychodził wielokrotnie za długi.\n\n"
             "• v2.4.4 (Wydanie naprawcze: awarie, anulowanie, synchronizacja i dokładność eksportu):\n"
             "  - Aplikacja macOS: otwarcie changelogu lub podglądu klipu nie zamyka już programu, a klipy MKV mają podgląd.\n"
             "  - Anulowanie od razu zatrzymuje FFmpeg i usuwa pliki tymczasowe. Okno Qt ma własny przycisk anulowania, a zadanie anulowane podczas uruchamiania nie działa już dalej w tle.\n"
@@ -2213,6 +2217,10 @@ def get_changelog_text(lang_name: str = "English") -> str:
     else:
         return (
             f"=== Focus Project Changelog & Version History ({APP_VERSION}) ===\n\n"
+            "• v2.4.5 (Faster rendering and MKV timing fix):\n"
+            "  - Rendering is faster: sound is compressed while the clips render, so joining only copies it. Picture and sound are unchanged.\n"
+            "  - Black bar detection stops as soon as bars are ruled out, and several episodes are examined at the same time.\n"
+            "  - MKV export with FFmpeg 6, the version in the DMG, writes correct frame times. In v2.4.4 the video came out many times too long.\n\n"
             "• v2.4.4 (Reliability release: crashes, cancelling, sync and export accuracy):\n"
             "  - Native macOS app: opening the changelog or a clip preview no longer closes the app, and MKV clips can be previewed.\n"
             "  - Cancel now stops FFmpeg at once and removes temporary files. The Qt window has its own Cancel button, and a job cancelled while it is still starting no longer runs in the background.\n"
@@ -2647,6 +2655,50 @@ class TextboxLogHandler(logging.Handler):
     def emit(self, record):
         msg = self.format(record)
         self.log_queue.put(("log", msg))
+
+
+class SoundtrackEncoder:
+    """
+    Compresses one sound track while the clips are still rendering, so joining only has to copy it.
+    One encoder takes the raw samples of all clips in order: separately compressed clips would leave gaps.
+    """
+    def __init__(self, generator: "ScenePackGenerator", path: Path):
+        generator._check_cancelled()
+        self.generator, self.path, self.error_path = generator, path, path.with_suffix(".log")
+        with open(self.error_path, "wb") as errors:
+            self.process = subprocess.Popen(
+                [str(generator.ffmpeg_path), '-y', '-hide_banner', '-loglevel', 'error', '-f', 's16le', '-ar', '48000', '-ac', '2',
+                 '-i', 'pipe:0', '-c:a', 'aac', '-b:a', STUDIO_AUDIO_BITRATE, str(path)],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors, creationflags=PlatformManager.get_creation_flags()
+            )
+        generator.register_subprocess(self.process)
+
+    def _fail(self) -> None:
+        self.generator._check_cancelled()
+        raise RuntimeError(f"Encoding the sound failed: {self.error_path.read_text(encoding='utf-8', errors='replace').strip()[-600:]}")
+
+    def feed(self, samples: Path) -> None:
+        try:
+            with open(samples, "rb") as raw:
+                shutil.copyfileobj(raw, self.process.stdin, 1 << 20)
+        except (BrokenPipeError, OSError):
+            self.close()
+            self._fail()
+
+    def finish(self) -> Path:
+        if self.close() != 0:
+            self._fail()
+        return self.path
+
+    def close(self) -> int:
+        """Ends the input and waits; safe to call again."""
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass  # the encoder is already gone
+        code = self.process.wait()
+        self.generator.unregister_subprocess(self.process)
+        return code
 
 
 class ScenePackGenerator:
@@ -3633,7 +3685,7 @@ class ScenePackGenerator:
                 self._letterbox_crop_cache[v_key] = ""
                 return ""
 
-            sample_fractions = [i / 10 for i in range(1, 10)]
+            sample_fractions = [i / 10 for i in (5, 3, 7, 1, 9, 2, 4, 6, 8)]
             top_bars = []
             bottom_bars = []
             left_bars = []
@@ -3683,6 +3735,9 @@ class ScenePackGenerator:
                 bottom_bars.append(bottom)
                 left_bars.append(left)
                 right_bars.append(right)
+                # Bars count only in pairs and in every frame, so most videos are settled by the first one
+                if min(top_bars + bottom_bars) < 24 and min(left_bars + right_bars) < 24:
+                    break
 
             if not top_bars:
                 self._letterbox_crop_cache[v_key] = ""
@@ -4635,6 +4690,7 @@ class ScenePackGenerator:
             logging.warning(f"Could not create temp dir on target volume ({e}), falling back to system temp.")
             temp_dir = Path(tempfile.mkdtemp(prefix="scenepack_tmp_"))
 
+        soundtracks: List[SoundtrackEncoder] = []
         try:
             SystemTelemetry.log_system_telemetry(target_path=output_path.parent, session_config={
                 "mode": self.mode,
@@ -4652,12 +4708,15 @@ class ScenePackGenerator:
             for src, start, end, _ in clips:
                 seconds_used[src] = seconds_used.get(src, 0.0) + max(0.0, end - start)
             main_source = max(sources, key=lambda s: seconds_used[s])
-            source_fps, layouts, hdr_filters = {}, {}, {}
-            for src in sources:
+
+            def examine(src):
                 self._check_cancelled()
-                source_fps[src] = fps_to_fraction(self._get_video_fps(src))
-                layouts[src] = self._picture_layout(src, aspect_ratio, auto_crop_black_bars)
-                hdr_filters[src] = self._hdr_filter(self._probe_color_metadata(src))
+                return (fps_to_fraction(self._get_video_fps(src)), self._picture_layout(src, aspect_ratio, auto_crop_black_bars),
+                        self._hdr_filter(self._probe_color_metadata(src)))
+
+            with ThreadPoolExecutor(max_workers=min(4, len(sources))) as executor:
+                examined = dict(zip(sources, executor.map(examine, sources)))
+            source_fps, layouts, hdr_filters = ({src: found[i] for src, found in examined.items()} for i in range(3))
             audio_tracks, audio_plan = self._plan_audio(sources, audio_track_index)
 
             # One file has one frame rate and one picture size: episodes that differ follow the most used one
@@ -4679,7 +4738,7 @@ class ScenePackGenerator:
             pix_fmt = 'yuv422p10le' if 'prores' in codec.lower() else 'yuv420p'
 
             def process_segment(index_and_clip):
-                """Encodes one clip. Returns (video chunk, audio chunk, source start, frame count) or an error text."""
+                """Encodes one clip. Returns (video chunk, raw samples per track, source start, frame count) or an error text."""
                 nonlocal completed_count
                 i, (src, start, end, avg_x) = index_and_clip
                 self._check_cancelled()
@@ -4694,7 +4753,7 @@ class ScenePackGenerator:
                 clip_seconds = float(frames / fps)
 
                 video_chunk = temp_dir / f"chunk_{i:04d}.{chunk_ext}"
-                audio_chunk = temp_dir / f"audio_{i:04d}.mov"
+                audio_chunks = [temp_dir / f"audio_{i:04d}_{number}.raw" for number in range(audio_tracks)]
                 layout = layouts[src]
                 pre = ("bwdif=mode=0:parity=-1:deint=1," if deinterlace else "") + (f"{hdr_filters[src]}," if hdr_filters[src] else "")
                 picture = self._picture_filter(layout, avg_x, canvas)
@@ -4717,10 +4776,8 @@ class ScenePackGenerator:
                     plan = audio_plan[src]
                     if None in plan:
                         cmd += ['-f', 'lavfi', '-t', f"{clip_seconds + 1.0:.3f}", '-i', 'anullsrc=r=48000:cl=stereo']
-                    if plan:
-                        for track in plan:
-                            cmd += ['-map', '1:a:0' if track is None else f'0:a:{track}']
-                        cmd += ['-af', audio_filter, '-c:a', 'pcm_s16le', '-map_chapters', '-1', str(audio_chunk)]
+                    for track, audio_chunk in zip(plan, audio_chunks):
+                        cmd += ['-map', '1:a:0' if track is None else f'0:a:{track}', '-af', audio_filter, '-f', 's16le', '-c:a', 'pcm_s16le', str(audio_chunk)]
                     if layout["mode"] == "blur":
                         cmd += ['-filter_complex', f"[0:V:0]{video_filter}[picture]", '-map', '[picture]']
                     else:
@@ -4758,7 +4815,7 @@ class ScenePackGenerator:
                 self.log_queue.put(("progress", 0.95 * done / total_segments, f"Rendering clips: {done}/{total_segments} ({int(100 * done / total_segments)}%)"))
                 if done % max(1, total_segments // 10) == 0 or done == total_segments:
                     logging.info(f"Completed {done}/{total_segments} segments...")
-                return error or (video_chunk, audio_chunk, clip_start, frames)
+                return error or (video_chunk, audio_chunks, clip_start, frames)
 
             encode_start_time = time.time()
             is_hw = any(hw in codec.lower() for hw in ("nvenc", "amf", "qsv", "videotoolbox"))
@@ -4771,8 +4828,15 @@ class ScenePackGenerator:
             logging.info(encode_msg)
             self.log_queue.put(("log", encode_msg))
 
+            # M4A for MKV as well: FFmpeg 6 loses the encoder's lead-in when copying from MKA, and the sound comes 21 ms late
+            soundtracks += [SoundtrackEncoder(self, temp_dir / f"sound_{number}.m4a") for number in range(audio_tracks)]
+            results = []
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                results = list(executor.map(process_segment, enumerate(clips)))
+                for result in executor.map(process_segment, enumerate(clips)):
+                    results.append(result)
+                    if not isinstance(result, str):
+                        for soundtrack, samples in zip(soundtracks, result[1]):
+                            soundtrack.feed(samples)
 
             chunks = [(clip, res) for clip, res in zip(clips, results) if not isinstance(res, str)]
             failures = [(i, clip, res) for i, (clip, res) in enumerate(zip(clips, results), start=1) if isinstance(res, str)]
@@ -4784,16 +4848,14 @@ class ScenePackGenerator:
                 self.log_queue.put(("log", f"[WARNING] {len(failures)} of {total_segments} clip(s) could not be rendered and were left out: "
                                     + ", ".join(f"#{i}" for i, _, _ in failures[:20])))
 
-            # Joining: picture is copied with recomputed frame times, sound is compressed once from the exact samples
+            # Joining: picture is copied with recomputed frame times, sound was compressed once from the exact samples
             total_frames = sum(res[3] for _, res in chunks)
             join_seconds = float(total_frames / fps)
-            video_list, audio_list = temp_dir / "video_list.txt", temp_dir / "audio_list.txt"
+            video_list = temp_dir / "video_list.txt"
             write_concat_list([res[0] for _, res in chunks], video_list)
-            write_concat_list([res[1] for _, res in chunks], audio_list)
             joined = temp_dir / f"joined.{target_ext}"
             tag_args = ['-tag:v', 'hvc1'] if 'hevc' in codec.lower() or '265' in codec else []
             container_args = (tag_args + ['-movflags', '+faststart']) if target_ext in ('mp4', 'mov', 'm4v') else []
-            sound_args = ['-c:a', 'aac', '-b:a', STUDIO_AUDIO_BITRATE, '-ar', '48000', '-af', 'asetpts=N/SR/TB']
 
             def report_join(line: str) -> None:
                 found = re.match(r"out_time_us=(\d+)", line)
@@ -4807,11 +4869,17 @@ class ScenePackGenerator:
                 str(self.ffmpeg_path), '-y', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1',
                 '-f', 'concat', '-safe', '0', '-i', str(video_list)
             ]
+            for soundtrack in soundtracks:
+                join_cmd += ['-i', str(soundtrack.finish())]
+            join_cmd += ['-map', '0:v:0', '-c:v', 'copy']
+            if target_ext != 'mkv':
+                # Not for Matroska: FFmpeg 6 reads the new times in the wrong unit there, and its times
+                # are whole milliseconds anyway, which the exact lengths of the chunks already give
+                join_cmd += ['-bsf:v', f"setts=ts=round(N*{fps.denominator}/{fps.numerator}/TB)"]
             if audio_tracks:
-                join_cmd += ['-f', 'concat', '-safe', '0', '-i', str(audio_list)]
-            join_cmd += ['-map', '0:v:0', '-c:v', 'copy', '-bsf:v', f"setts=ts=round(N*{fps.denominator}/{fps.numerator}/TB)"]
-            if audio_tracks:
-                join_cmd += ['-map', '1:a'] + sound_args
+                for number in range(1, audio_tracks + 1):
+                    join_cmd += ['-map', f'{number}:a']
+                join_cmd += ['-c:a', 'copy']
                 tags = self._probe_source(main_source)["audio"]
                 for out_index, track in enumerate(audio_plan[main_source]):
                     if track is not None and track < len(tags):
@@ -4843,11 +4911,14 @@ class ScenePackGenerator:
                 digits = max(3, len(str(len(chunks))))
 
                 def export_clip(index_and_chunk):
-                    number, (_, (video_chunk, audio_chunk, _, _)) = index_and_chunk
+                    number, (_, (video_chunk, audio_chunks, _, _)) = index_and_chunk
                     self._check_cancelled()
                     cmd = [str(self.ffmpeg_path), '-y', '-hide_banner', '-loglevel', 'error', '-i', str(video_chunk)]
-                    cmd += ['-i', str(audio_chunk), '-map', '0:v:0', '-map', '1:a'] if audio_tracks else ['-map', '0:v:0']
-                    cmd += ['-c:v', 'copy'] + (sound_args if audio_tracks else []) + container_args
+                    for samples in audio_chunks:
+                        cmd += ['-f', 's16le', '-ar', '48000', '-ac', '2', '-i', str(samples)]
+                    for stream in ['0:v:0'] + [f'{track}:a' for track in range(1, len(audio_chunks) + 1)]:
+                        cmd += ['-map', stream]
+                    cmd += ['-c:v', 'copy', '-c:a', 'aac', '-b:a', STUDIO_AUDIO_BITRATE] + container_args
                     cmd.append(str(clips_dir / f"Scene_{number:0{digits}d}.{target_ext}"))
                     return self.run_subprocess(cmd, capture_output=True, text=True).returncode == 0
 
@@ -4868,6 +4939,8 @@ class ScenePackGenerator:
             self.log_queue.put(("progress", 1.0, "Render complete"))
             return output_path
         finally:
+            for soundtrack in soundtracks:
+                soundtrack.close()
             logging.info("Cleaning up temporary chunk files...")
             shutil.rmtree(temp_dir, ignore_errors=True)
             gc.collect()
