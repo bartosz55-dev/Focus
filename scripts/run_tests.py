@@ -59,6 +59,11 @@ def main() -> int:
         for page, _ in zip(details, range(MAX_ANNOTATIONS - 1)):
             annotate("error", "Details", page)
         slowest = sorted(result.seconds.items(), key=lambda item: -item[1])[:15]
+        from scenepack_generator_backend import ScenePackGenerator
+        generator = ScenePackGenerator()
+        annotate("notice", "Encoders used on this computer", "\n".join(
+            f"{wanted}: {' '.join([codec, *options])}" for wanted in ("auto", "h264", "hevc", "av1")
+            for codec, options in [generator._get_best_video_codec_and_args(wanted)]))
         annotate("notice", "Slowest tests", "\n".join(f"{seconds:6.1f} s  {name}" for name, seconds in slowest))
     return 0 if result.wasSuccessful() else 1
 

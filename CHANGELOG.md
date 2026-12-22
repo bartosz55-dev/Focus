@@ -18,6 +18,7 @@ All notable changes, milestones, and release notes for **Focus AI Scenepack Gene
 * Trimming: the start and end of a clip can be corrected in the preview, in the Qt version also in the table.
 * Qt window: the options wrap instead of being cut off at the right edge.
 * An output folder that cannot be written to and a disk that disappears are reported clearly, and special characters in a character's name no longer break the file name.
+* Windows: the Intel encoder and x264 are used before Microsoft's software encoder, and AV1 works with more FFmpeg packages. The log says when FFmpeg cannot encode the chosen format.
 * The Mac package contains FFmpeg 9.1 under the GPL, and all packages contain the license texts of third-party software.
 
 ## v2.4.5 (2026-12-22) - Faster rendering and MKV timing fix

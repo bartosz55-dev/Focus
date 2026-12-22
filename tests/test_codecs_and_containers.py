@@ -1,6 +1,7 @@
 import _sandbox  # noqa: F401  (keeps tests out of the real home folder)
 import os
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -50,6 +51,27 @@ class TestCodecsAndContainers(unittest.TestCase):
         """Test probing AV1 encoder."""
         codec, args = self.generator._get_best_video_codec_and_args(selected_codec="av1")
         self.assertTrue("av1" in codec.lower())
+
+    def available(self, *encoders):
+        """Pretends that FFmpeg can encode with exactly these encoders; Microsoft's one has no hardware here."""
+        def run(cmd, **_):
+            usable = cmd[cmd.index("-c:v") + 1] in encoders and "-hw_encoding" not in cmd
+            return subprocess.CompletedProcess(cmd, 0 if usable else 1, b"", b"")
+        return patch.object(self.generator, "run_subprocess", side_effect=run)
+
+    def test_windows_prefers_real_hardware_and_x264_to_the_microsoft_encoder(self):
+        with patch.object(backend.PlatformManager, "is_windows", return_value=True), patch.object(backend.PlatformManager, "is_macos", return_value=False):
+            for request in ("auto", "h264"):
+                for usable, expected in ((("h264_qsv", "h264_mf", "libx264"), "h264_qsv"), (("h264_mf", "libx264"), "libx264"), (("h264_mf",), "h264_mf")):
+                    self.generator = backend.ScenePackGenerator()
+                    with self.available(*usable):
+                        self.assertEqual(self.generator._get_best_video_codec_and_args(request)[0], expected, (request, usable))
+
+    def test_missing_encoder_is_not_replaced_silently(self):
+        self.generator.log_queue = MagicMock()
+        with self.available("libx264"):
+            self.assertEqual(self.generator._get_best_video_codec_and_args("av1")[0], "libx264")
+        self.assertIn("Using H.264 instead", str(self.generator.log_queue.put.call_args_list))
 
     def test_prores_pixel_format_and_mov_auto_switch(self):
         """Verify ProRes automatically requires .mov and sets yuv422p10le pixel format."""

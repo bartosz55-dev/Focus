@@ -3,6 +3,7 @@ End-to-end regression tests. They run the real FFmpeg on small generated videos,
 covered here were invisible to tests that only looked at command lines.
 """
 import _sandbox  # noqa: F401  (keeps tests out of the real home folder)
+import contextlib
 import hashlib
 import json
 import os
@@ -214,8 +215,9 @@ class TestRealRendering(unittest.TestCase):
         run = self.generator.run_subprocess
 
         def unplug(cmd, **kwargs):
-            if "-video_track_timescale" in cmd and float(cmd[cmd.index("-ss") + 1]) > 6 and source.exists():
-                source.rename(away)
+            if "-video_track_timescale" in cmd and float(cmd[cmd.index("-ss") + 1]) > 6:
+                with contextlib.suppress(FileNotFoundError):  # several clips render at once
+                    source.rename(away)
             return run(cmd, **kwargs)
         with patch.object(self.generator, "run_subprocess", unplug), self.assertRaisesRegex(RuntimeError, "usb.mkv.*no longer available"):
             self.render("unplugged.mp4", intervals, source=source)
@@ -247,6 +249,16 @@ class TestRealRendering(unittest.TestCase):
             self.assertAlmostEqual(sound, float(streams(part, "video")[0]["duration"]), delta=0.03)
             self.assertLess(part.stat().st_size, 0.0006e9 * 1.05)
             self.assertTrue(part.with_suffix(".edl").exists())
+
+    def test_size_limit_holds_for_encoders_that_miss_the_bitrate(self):
+        source = self.dir / "noisy.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=12,noise=alls=12:allf=t", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", source)
+        intervals = [(float(i * 2), i * 2 + 1.5, 0.5) for i in range(6)]
+        out = self.render("av1.mp4", intervals, source=source, max_size_gb=0.0015, video_codec="av1")
+        self.assertEqual(self.generator.last_outputs, [out])
+        self.assertLess(out.stat().st_size, 1.5e6)
+        self.assertEqual([s["codec_name"] for s in streams(out, "video")], ["av1"])
+        self.assertEqual(len(frame_times(out)), 6 * 36)
 
     def test_black_bars_missing_from_one_sample_are_not_cropped(self):
         ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x240:r=24:d=10", "-vf",

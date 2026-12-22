@@ -2018,6 +2018,7 @@ def get_changelog_text(lang_name: str = "English") -> str:
             "  - Przycinanie: początek i koniec klipu można poprawić w podglądzie, a w wersji Qt także w tabeli.\n"
             "  - Okno Qt: opcje przechodzą do kolejnego wiersza, zamiast być ucięte przy prawej krawędzi.\n"
             "  - Folder, w którym nie można zapisywać, i znikający dysk są zgłaszane jasnym komunikatem, a znaki specjalne w imieniu postaci nie psują już nazwy pliku.\n"
+            "  - Windows: koder Intela i x264 mają pierwszeństwo przed programowym koderem Microsoftu, a AV1 działa z większą liczbą pakietów FFmpeg. Dziennik informuje, gdy FFmpeg nie obsługuje wybranego formatu.\n"
             "  - Paczka na Maca zawiera FFmpeg 9.1 na licencji GPL, a wszystkie paczki zawierają teksty licencji użytego oprogramowania.\n\n"
             "• v2.4.5 (Szybszy render i poprawka czasu w MKV):\n"
             "  - Render jest szybszy: dźwięk jest kompresowany podczas renderowania klipów, więc przy łączeniu wystarczy go skopiować. Obraz i dźwięk się nie zmieniły.\n"
@@ -2356,6 +2357,7 @@ def get_changelog_text(lang_name: str = "English") -> str:
             "  - Trimming: the start and end of a clip can be corrected in the preview, in the Qt version also in the table.\n"
             "  - Qt window: the options wrap instead of being cut off at the right edge.\n"
             "  - An output folder that cannot be written to and a disk that disappears are reported clearly, and special characters in a character's name no longer break the file name.\n"
+            "  - Windows: the Intel encoder and x264 are used before Microsoft's software encoder, and AV1 works with more FFmpeg packages. The log says when FFmpeg cannot encode the chosen format.\n"
             "  - The Mac package contains FFmpeg 9.1 under the GPL, and all packages contain the license texts of third-party software.\n\n"
             "• v2.4.5 (Faster rendering and MKV timing fix):\n"
             "  - Rendering is faster: sound is compressed while the clips render, so joining only copies it. Picture and sound are unchanged.\n"
@@ -3546,6 +3548,8 @@ class ScenePackGenerator:
 
         is_mac = PlatformManager.is_macos()
         is_win = PlatformManager.is_windows()
+        # Without this option Media Foundation uses Microsoft's software encoder, which is worse than x264 and x265
+        mf_hardware = ["-hw_encoding", "1"]
 
         if sel in ("h264", "avc", "x264"):
             if is_mac:
@@ -3558,8 +3562,9 @@ class ScenePackGenerator:
                     ("h264_nvenc", ["-preset", "fast"]),
                     ("h264_qsv", ["-preset", "veryfast"]),
                     ("h264_amf", []),
-                    ("h264_mf", []),
-                    ("libx264", ["-preset", "veryfast"])
+                    ("h264_mf", mf_hardware),
+                    ("libx264", ["-preset", "veryfast"]),
+                    ("h264_mf", [])
                 ]
             else:
                 candidates = [
@@ -3580,8 +3585,9 @@ class ScenePackGenerator:
                     ("hevc_nvenc", ["-preset", "fast", "-tag:v", "hvc1"]),
                     ("hevc_qsv", ["-preset", "veryfast", "-tag:v", "hvc1"]),
                     ("hevc_amf", ["-tag:v", "hvc1"]),
-                    ("hevc_mf", ["-tag:v", "hvc1"]),
-                    ("libx265", ["-preset", "veryfast", "-tag:v", "hvc1"])
+                    ("hevc_mf", mf_hardware + ["-tag:v", "hvc1"]),
+                    ("libx265", ["-preset", "veryfast", "-tag:v", "hvc1"]),
+                    ("hevc_mf", ["-tag:v", "hvc1"])
                 ]
             else:
                 candidates = [
@@ -3597,7 +3603,9 @@ class ScenePackGenerator:
                 ("av1_qsv", ["-preset", "veryfast"]),
                 ("av1_amf", []),
                 ("av1_videotoolbox", []),
-                ("libsvtav1", [])
+                ("libsvtav1", []),
+                # Many FFmpeg packages for Windows have only this one
+                ("libaom-av1", ["-cpu-used", "8", "-row-mt", "1"])
             ]
         elif sel in ("prores", "prores_ks"):
             if is_mac:
@@ -3623,11 +3631,11 @@ class ScenePackGenerator:
                     ("hevc_nvenc", ["-preset", "fast"]),
                     ("h264_amf", []),
                     ("hevc_amf", []),
-                    ("h264_mf", []),
-                    ("hevc_mf", []),
                     ("h264_qsv", ["-preset", "veryfast"]),
                     ("hevc_qsv", ["-preset", "veryfast"]),
-                    ("libx264", ["-preset", "veryfast"])
+                    ("h264_mf", mf_hardware),
+                    ("libx264", ["-preset", "veryfast"]),
+                    ("h264_mf", [])
                 ]
             else:
                 candidates = [
@@ -3656,6 +3664,8 @@ class ScenePackGenerator:
 
         fallback = ("libx264", ["-preset", "veryfast"])
         setattr(self, cache_key, fallback)
+        if sel != "auto":
+            self.log_queue.put(("log", f"[WARNING] This FFmpeg cannot encode {selected_codec}. Using H.264 instead."))
         logging.info(f"Using CPU video encoder fallback: '{fallback[0]}'")
         return fallback
 
@@ -4745,6 +4755,8 @@ class ScenePackGenerator:
                 return ['-crf', '24', '-preset', '7']
             crf, preset = {'14': ('18', '5'), '16': ('22', '6'), '24': ('34', '9')}.get(crf_val, ('28', '7'))
             return ['-crf', crf, '-preset', preset]
+        if 'libaom' in codec:
+            return ['-crf', '24' if is_auto_source else {'14': '18', '16': '22', '24': '34'}.get(crf_val, '28'), '-b:v', '0']
         if 'prores' in codec:
             if "low" in quality_str or "draft" in quality_str:
                 return ['-profile:v', '0']
@@ -5101,7 +5113,7 @@ class ScenePackGenerator:
                     audio_filter += ",loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000"
                 audio_filter += f",apad,atrim=end_sample={samples}"
 
-                def build(hwaccel: List[str], video_chunk: Any, audio_chunks: List[Any]) -> List[str]:
+                def build(hwaccel: List[str], video_chunk: Any, audio_chunks: List[Any], fixed_bps: Optional[int] = limited_bps) -> List[str]:
                     cmd = [str(self.ffmpeg_path), '-y', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1'] + hwaccel + [
                         # A hair early: Matroska rounds frame times to 1 ms and would lose the first frame
                         '-ss', f"{max(0.0, clip_start - 0.003):.6f}",
@@ -5118,7 +5130,7 @@ class ScenePackGenerator:
                     else:
                         cmd += ['-map', '0:V:0', '-vf', video_filter]
                     return cmd + ['-c:v', codec] + extra_args + self._rate_control_args(
-                        codec, export_quality, lambda: self.get_video_bitrate(src), limited_bps
+                        codec, export_quality, lambda: self.get_video_bitrate(src), fixed_bps
                     ) + [
                         '-g', '24', '-keyint_min', '24', '-bf', '0',
                         '-pix_fmt', pix_fmt,
@@ -5148,8 +5160,15 @@ class ScenePackGenerator:
                     self._check_cancelled()
                     if result.returncode != 0 and hwaccel_flags:
                         # Some codecs cannot be decoded in hardware
+                        hwaccel_flags = []
                         result = self.run_subprocess(build([], video_chunk, audio_chunks), capture_output=True, text=True)
                         self._check_cancelled()
+                    if limited_bps and 'prores' not in codec and result.returncode == 0 and video_chunk.exists():
+                        overshoot = video_chunk.stat().st_size / (limited_bps * clip_seconds / 8)
+                        if overshoot > 1.05:
+                            # Encoders miss the bitrate of short clips, SVT-AV1 by half: once more with that much less
+                            result = self.run_subprocess(build(hwaccel_flags, video_chunk, audio_chunks, int(limited_bps / overshoot)), capture_output=True, text=True)
+                            self._check_cancelled()
 
                 error = None
                 encoded = re.findall(r"^frame=\s*(\d+)", result.stdout or "", re.MULTILINE)
@@ -5176,7 +5195,7 @@ class ScenePackGenerator:
                 return error or (video_chunk, audio_chunks, clip_start, frames)
 
             encode_start_time = time.time()
-            is_hw = any(hw in codec.lower() for hw in ("nvenc", "amf", "qsv", "videotoolbox"))
+            is_hw = any(hw in codec.lower() for hw in ("nvenc", "amf", "qsv", "videotoolbox")) or "-hw_encoding" in extra_args
             max_workers = ThreadOptimizer.get_optimal_threads("render_hardware" if is_hw else "render_software")
             encode_msg = (
                 f"[PERF] Parallel Encode: Launching {max_workers} worker threads "
