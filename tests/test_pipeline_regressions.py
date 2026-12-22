@@ -573,13 +573,21 @@ class TestSmallHelpers(unittest.TestCase):
             generator.ffmpeg_path, generator.ffprobe_path = generator.bin_dir / "ffmpeg", generator.bin_dir / "ffprobe"
             with patch.object(backend.shutil, "which", return_value=None), patch.object(backend.platform, "machine", return_value="arm64"), \
                  patch.object(backend.PlatformManager, "is_macos", return_value=True), patch.object(backend.PlatformManager, "is_windows", return_value=False), \
-                 patch.object(backend, "FFMPEG_MACOS_ARM64_URL", source.as_uri()):
+                 patch.object(backend.subprocess, "run"), patch.object(backend, "FFMPEG_MACOS_ARM64_URL", source.as_uri()):
                 with self.assertRaisesRegex(RuntimeError, "not the expected one"):
                     generator._check_and_download_ffmpeg()
                 self.assertFalse(generator.ffmpeg_path.exists())
                 with patch.object(backend, "FFMPEG_MACOS_ARM64_SHA256", sums):
                     generator._check_and_download_ffmpeg()
             self.assertEqual(generator.ffprobe_path.read_text(), "fake ffprobe")
+
+    @unittest.skipUnless(os.name == "nt", "only Windows package managers put a launcher in front of FFmpeg")
+    def test_timeout_also_stops_the_program_behind_a_launcher(self):
+        launcher = "import subprocess, sys; subprocess.run([sys.executable, '-c', 'import time; time.sleep(60)'])"
+        started = time.time()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            ScenePackGenerator().run_subprocess([sys.executable, "-c", launcher], capture_output=True, timeout=3)
+        self.assertLess(time.time() - started, 30)
 
     def test_character_names_never_break_the_file_name(self):
         name = backend.generate_scene_standard_filename
