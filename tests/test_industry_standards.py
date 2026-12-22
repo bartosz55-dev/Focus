@@ -107,6 +107,8 @@ class TestIndustryStandardsAndQuality(unittest.TestCase):
         def fake_run(cmd, *args, **kwargs):
             if Path(str(cmd[-1])).suffix in (".mov", ".mp4"):
                 Path(str(cmd[-1])).write_bytes(b"dummy_video_bytes")
+            for samples in (Path(str(arg)) for arg in cmd if str(arg).endswith(".raw")):
+                samples.write_bytes(bytes(48000))
             return MagicMock(returncode=0, stdout="", stderr="")
 
         with patch.object(generator, "run_subprocess", side_effect=fake_run) as mock_run, \

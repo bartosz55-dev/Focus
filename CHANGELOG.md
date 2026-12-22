@@ -6,6 +6,12 @@ All notable changes, milestones, and release notes for **Focus AI Scenepack Gene
 
 ---
 
+## v2.4.5 (2026-12-22) - Faster rendering and MKV timing fix
+
+* Rendering is faster: sound is compressed while the clips render, so joining only copies it. Picture and sound are unchanged.
+* Black bar detection stops as soon as bars are ruled out, and several episodes are examined at the same time.
+* MKV export with FFmpeg 6, the version in the DMG, writes correct frame times. In v2.4.4 the video came out many times too long.
+
 ## v2.4.4 (2026-12-22) - Reliability release: crashes, cancelling, sync and export accuracy
 
 * Native macOS app: opening the changelog or a clip preview no longer closes the app, and MKV clips can be previewed.
