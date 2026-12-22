@@ -254,10 +254,13 @@ class TestRealRendering(unittest.TestCase):
         source = self.dir / "noisy.mp4"
         ffmpeg("-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=12,noise=alls=12:allf=t", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", source)
         intervals = [(float(i * 2), i * 2 + 1.5, 0.5) for i in range(6)]
+        encoded = self.rendered_clips()
         out = self.render("av1.mp4", intervals, source=source, max_size_gb=0.0015, video_codec="av1")
-        self.assertEqual(self.generator.last_outputs, [out])
+        bitrates = [cmd[cmd.index("-b:v") + 1] for cmd in encoded]
+        self.assertEqual(len(self.generator.last_outputs), 1, ([p.stat().st_size for p in self.generator.last_outputs], bitrates))
         self.assertLess(out.stat().st_size, 1.5e6)
-        self.assertEqual([s["codec_name"] for s in streams(out, "video")], ["av1"])
+        for file in (out, self.render("av1_quality.mkv", intervals[:2], source=source, video_codec="av1")):
+            self.assertEqual([s["codec_name"] for s in streams(file, "video")], ["av1"])
         self.assertEqual(len(frame_times(out)), 6 * 36)
 
     def test_black_bars_missing_from_one_sample_are_not_cropped(self):

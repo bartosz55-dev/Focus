@@ -3604,8 +3604,9 @@ class ScenePackGenerator:
                 ("av1_amf", []),
                 ("av1_videotoolbox", []),
                 ("libsvtav1", []),
-                # Many FFmpeg packages for Windows have only this one
-                ("libaom-av1", ["-cpu-used", "8", "-row-mt", "1"])
+                # Many FFmpeg packages for Windows have only this one,
+                # and its normal mode manages only a few frames per second in 1080p
+                ("libaom-av1", ["-usage", "realtime", "-cpu-used", "7", "-row-mt", "1"])
             ]
         elif sel in ("prores", "prores_ks"):
             if is_mac:
@@ -4729,6 +4730,9 @@ class ScenePackGenerator:
             limit = ['-b:v', f"{fixed_bps // 1000}k"]
             if 'libsvtav1' in codec:
                 return limit + ['-preset', '7']
+            if 'libaom' in codec:
+                # Equal limits switch it to constant bitrate, the only mode in which it keeps to the number
+                return limit + ['-minrate', limit[1], '-maxrate', limit[1], '-bufsize', limit[1]]
             return limit + ['-maxrate', f"{fixed_bps * 3 // 2000}k", '-bufsize', f"{fixed_bps * 2 // 1000}k"]
         quality_str = export_quality.lower()
         is_auto_source = any(k in quality_str for k in ("auto", "source", "źródł", "dopasuj", "match"))
@@ -5163,12 +5167,17 @@ class ScenePackGenerator:
                         hwaccel_flags = []
                         result = self.run_subprocess(build([], video_chunk, audio_chunks), capture_output=True, text=True)
                         self._check_cancelled()
-                    if limited_bps and 'prores' not in codec and result.returncode == 0 and video_chunk.exists():
+                    # Encoders miss the bitrate of short clips, SVT-AV1 by half: again with that much less, twice at most
+                    bps = limited_bps if 'prores' not in codec else None
+                    for _ in range(2 if bps else 0):
+                        if result.returncode != 0 or not video_chunk.exists():
+                            break
                         overshoot = video_chunk.stat().st_size / (limited_bps * clip_seconds / 8)
-                        if overshoot > 1.05:
-                            # Encoders miss the bitrate of short clips, SVT-AV1 by half: once more with that much less
-                            result = self.run_subprocess(build(hwaccel_flags, video_chunk, audio_chunks, int(limited_bps / overshoot)), capture_output=True, text=True)
-                            self._check_cancelled()
+                        if overshoot <= 1.05:
+                            break
+                        bps = int(bps / overshoot)
+                        result = self.run_subprocess(build(hwaccel_flags, video_chunk, audio_chunks, bps), capture_output=True, text=True)
+                        self._check_cancelled()
 
                 error = None
                 encoded = re.findall(r"^frame=\s*(\d+)", result.stdout or "", re.MULTILINE)
