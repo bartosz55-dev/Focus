@@ -108,9 +108,9 @@ public enum SettingsSubTab: String, CaseIterable, Identifiable, Sendable {
 
 @MainActor
 public final class AppState: ObservableObject {
-    public static let appVersion: String = "v2.4.5"
-    public static let appVersionShort: String = "2.4.5"
-    public static let appBuild: String = "245"
+    public static let appVersion: String = "v2.4.6"
+    public static let appVersionShort: String = "2.4.6"
+    public static let appBuild: String = "246"
     public static let repositoryURL: String = "https://github.com/bartosz55-dev/Focus"
 
     // Media selections
@@ -160,6 +160,9 @@ public final class AppState: ObservableObject {
         AudioTrackItem(index: -1, label: "Keep All Audio Tracks (Multi-Audio)")
     ]
     @Published public var galleryProfiles: [CharacterProfile] = []
+    @Published public var savedCharacters: [SavedCharacter] = CharacterLibrary.load()
+    @Published public var companionImageURL: URL?
+    @Published public var unfinishedRender: UnfinishedRender? = UnfinishedRender.find()
     @Published public var logLines: [String] = []
 
     private static let logDateFormatter: DateFormatter = {
@@ -364,6 +367,14 @@ public final class AppState: ObservableObject {
         if let snap = boolVal(data["snap_cuts"]) { settings.snapCuts = snap }
         if let norm = boolVal(data["audio_normalize"]) { settings.audioNormalize = norm }
         if let deint = boolVal(data["deinterlace"]) { settings.deinterlace = deint }
+        if let rate = boolVal(data["rate_clips"]) { settings.rateClips = rate }
+        if let keep = (data["keep"] as? String).flatMap(ClipSelectionRules.Limit.init) { settings.selection.limit = keep }
+        if let clips = numInt(data["best_clips"]) { settings.selection.bestClips = clips }
+        if let minutes = numDouble(data["best_minutes"]) { settings.selection.bestMinutes = minutes }
+        if let company = (data["company"] as? String).flatMap(ClipSelectionRules.Company.init) { settings.selection.company = company }
+        if let repeats = boolVal(data["skip_repeats"]) { settings.selection.skipRepeats = repeats }
+        if let text = boolVal(data["skip_text"]) { settings.selection.skipText = text }
+        if let size = numDouble(data["max_size_gb"]) { settings.maxSizeGB = size }
         if let qStr = data["quality"] as? String {
             settings.quality = ExportQualityOption.parse(qStr)
         }
@@ -503,15 +514,8 @@ public final class AppState: ObservableObject {
                 showToast("No clip intervals found in JSON.", icon: "exclamationmark.triangle")
                 return
             }
-            var clips: [ClipInterval] = []
-            for (idx, item) in rawList.enumerated() {
-                let src = (item["source"] as? String) ?? ""
-                let s = (item["start"] as? Double) ?? Double(item["start"] as? Int ?? 0)
-                let e = (item["end"] as? Double) ?? Double(item["end"] as? Int ?? 0)
-                let avg = (item["avg_x"] as? Double) ?? 0.5
-                let thumb = (item["thumb_path"] as? String) ?? ""
-                clips.append(ClipInterval(id: idx + 1, source: src, start: s, end: e, duration: max(0.0, e - s), avgX: avg, thumbPath: thumb, isSelected: true))
-            }
+            let clips = try JSONDecoder().decode([ClipInterval].self, from: JSONSerialization.data(withJSONObject: rawList))
+                .enumerated().map { $1.numbered($0) }
             self.detectedClips = clips
             self.processingStatus = "Loaded \(clips.count) clips from scan file."
             self.appendLog("[INFO] Loaded \(clips.count) clip(s) from: \(url.lastPathComponent)")
@@ -540,6 +544,87 @@ public final class AppState: ObservableObject {
         for i in detectedClips.indices {
             detectedClips[i].isSelected = select
         }
+    }
+
+    /// Checks exactly the clips the selection rules ask for. Scans without ratings are left alone.
+    public func applySelectionRules() {
+        guard detectedClips.contains(where: { $0.score != nil }) else { return }
+        for (index, keep) in settings.selection.apply(to: detectedClips).enumerated() {
+            detectedClips[index].isSelected = keep
+        }
+    }
+
+    public func trimClip(_ id: Int, start: Double, end: Double) {
+        guard let index = detectedClips.firstIndex(where: { $0.id == id }), end - start >= 0.1 else { return }
+        detectedClips[index].start = max(0, start)
+        detectedClips[index].end = end
+        saveReviewedClips()
+    }
+
+    /// Puts corrected clips back into the saved scan, so they are not lost with the window.
+    private func saveReviewedClips() {
+        let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Focus")
+        let fallback = selectedVideoURLs.first?.path ?? ""
+        let clips = detectedClips.map { clip in
+            guard clip.source.isEmpty else { return clip }
+            var copy = ClipInterval(id: clip.id, source: fallback, start: clip.start, end: clip.end, avgX: clip.avgX, thumbPath: clip.thumbPath, isSelected: clip.isSelected)
+            copy.score = clip.score
+            return copy
+        }
+        do {
+            let list = try JSONSerialization.jsonObject(with: JSONEncoder().encode(clips))
+            let data = try JSONSerialization.data(withJSONObject: ["intervals": list, "intervals_count": clips.count])
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try data.write(to: folder.appendingPathComponent("last_scan_checkpoint.json"), options: .atomic)
+        } catch {
+            appendLog("[WARNING] The corrected clips could not be saved: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: Character library
+
+    /// Name of a saved character, or the file name of any other picture.
+    public func referenceName(_ url: URL) -> String {
+        savedCharacters.first { $0.image.standardizedFileURL == url.standardizedFileURL }?.name ?? url.lastPathComponent
+    }
+
+    public func saveCharacter(name: String, image: URL) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        do {
+            try CharacterLibrary.save(name: name, image: image, mode: mode.rawValue)
+            savedCharacters = CharacterLibrary.load()
+            showToast("Saved \(name) to your characters", icon: "person.crop.circle.badge.checkmark")
+        } catch {
+            showToast("Could not save the character: \(error.localizedDescription)", icon: "xmark.octagon")
+        }
+    }
+
+    public func useCharacter(_ character: SavedCharacter) {
+        if let saved = DetectionMode(rawValue: character.mode) { mode = saved }
+        addReferenceImages([character.image], replacing: true)
+        currentTab = .generator
+    }
+
+    public func deleteCharacter(_ character: SavedCharacter) {
+        CharacterLibrary.delete(character)
+        savedCharacters = CharacterLibrary.load()
+        referenceImageURLs.removeAll { $0 == character.image }
+        if companionImageURL == character.image { companionImageURL = nil }
+    }
+
+    // MARK: Interrupted renders
+
+    public func resumeRender() {
+        guard !isProcessing, let render = unfinishedRender else { return }
+        outputURL = render.output
+        launch(["--resume"], runID: beginJob(status: "Continuing \(render.output.lastPathComponent)...", reason: "Focus rendering scenepack"))
+    }
+
+    public func discardUnfinishedRender() {
+        guard !isProcessing else { return }
+        unfinishedRender?.discard()
+        unfinishedRender = nil
     }
 
     public func startScan() {
@@ -603,6 +688,12 @@ public final class AppState: ObservableObject {
         if settings.preventSleep {
             args.append("--prevent-sleep")
         }
+        if settings.rateClips {
+            args.append("--rate-clips")
+            if let companionImageURL {
+                args += ["--with-character", companionImageURL.path]
+            }
+        }
 
         launch(args, runID: runID)
     }
@@ -654,6 +745,9 @@ public final class AppState: ObservableObject {
         }
         if settings.deinterlace {
             args.append("--deinterlace")
+        }
+        if settings.maxSizeGB > 0 {
+            args += ["--max-size-gb", String(settings.maxSizeGB)]
         }
         if settings.preventSleep {
             args.append("--prevent-sleep")
@@ -736,6 +830,7 @@ public final class AppState: ObservableObject {
         currentEpisodeEta = nil
         seasonBatchEta = nil
         SleepManager.shared.allowSleep()
+        unfinishedRender = UnfinishedRender.find()
     }
 
     private func launch(_ args: [String], runID: UUID, cleanup: @escaping @Sendable () -> Void = {}) {
@@ -787,17 +882,22 @@ public final class AppState: ObservableObject {
             showToast(profiles.isEmpty ? "No faces found. Check the detection mode." : "Found \(profiles.count) character profile(s)!", icon: "person.2.fill")
         case .reviewReady(let clips):
             self.detectedClips = clips
+            applySelectionRules()
             finishJob(status: "Scan complete! Found \(clips.count) clip(s).")
             self.appendLog("[INFO] Scan finished successfully with \(clips.count) candidate clip(s).")
             if settings.autoRender && !clips.isEmpty {
                 startRender()
             }
-        case .renderComplete(let out):
-            let url = URL(fileURLWithPath: out)
+        case .renderComplete(let out, let parts):
+            var url = URL(fileURLWithPath: out)
+            let saved = parts > 1 ? "\(url.lastPathComponent) and \(parts - 1) more part(s)" : url.lastPathComponent
             // The engine may have changed the extension to one the codec fits into
+            if parts > 1, let chosen = outputURL {
+                url = chosen.deletingPathExtension().appendingPathExtension(url.pathExtension)
+            }
             self.outputURL = url
             self.finishedOutputs.insert(url)
-            finishJob(status: "Render complete! Saved to \(url.lastPathComponent)")
+            finishJob(status: "Render complete! Saved to \(saved)")
             self.progressValue = 1.0
             NSSound(named: "Glass")?.play()
             showToast("Scenepack successfully rendered!", icon: "checkmark.seal.fill")

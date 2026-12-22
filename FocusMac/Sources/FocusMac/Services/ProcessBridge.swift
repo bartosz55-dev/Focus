@@ -8,7 +8,7 @@ public enum BridgeEvent: Sendable {
     case galleryStatus(String)
     case galleryResults([CharacterProfile])
     case reviewReady([ClipInterval])
-    case renderComplete(String)
+    case renderComplete(String, parts: Int)
     case audioTracks([AudioTrackItem])
     case masterConcatComplete(String)
     case error(String)
@@ -362,14 +362,19 @@ public actor ProcessBridge {
     }
 
     /// Asks the engine to stop. It ends its FFmpeg children and removes its temporary files on its own.
-    public static func terminateCurrentProcess() {
+    /// `keepingClips` is for closing the app: nobody gave the render up, so the finished clips stay for later.
+    public static func terminateCurrentProcess(keepingClips: Bool = false) {
         let process = currentJob.with { job -> Process? in
             job.ticket += 1
             defer { job.process = nil }
             return job.process
         }
         if let process, process.isRunning {
-            process.terminate()
+            if keepingClips {
+                kill(process.processIdentifier, SIGHUP)
+            } else {
+                process.terminate()
+            }
         }
     }
 
@@ -677,7 +682,7 @@ public actor ProcessBridge {
             }
         case "render_complete":
             if let out = json["output"] as? String {
-                onEvent(.renderComplete(out))
+                onEvent(.renderComplete(out, parts: (json["parts"] as? [String])?.count ?? 1))
                 onEvent(.log("[SUCCESS] Master render completed: \(out)"))
             }
         case "error":

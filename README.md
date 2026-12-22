@@ -14,6 +14,12 @@ Focus runs on macOS (native SwiftUI app or PySide6 Qt GUI) and Windows (PySide6 
 * Multi-reference matching lets you pick several photos of the same character (different angles, lighting, or expressions) so the scanner matches more scenes accurately.
 * Character discovery gallery scans a video, groups unique faces into clusters, and displays them as cards so you can pick who to clip without providing your own image.
 
+### Choosing clips
+* Clip ratings score every clip after the scan by the size and sharpness of the face, movement and light. You can keep the best 100 clips or the best 10 minutes and change the rules without scanning again.
+* Company filters keep clips where no other face is visible, or clips with a second chosen character.
+* Repeated shots from recaps, flashbacks and openings, and clips with burned-in subtitles, can be left out.
+* The character library keeps a character for other episodes and series.
+
 ### Editing and timeline integration
 * Timeline XML export generates an Apple FCPXML (version 4) file alongside the video. You can drag the XML directly into Adobe Premiere Pro, DaVinci Resolve, or Final Cut Pro to load all cut points without re-encoding.
 * Auto-crop letterbox samples video frames at multiple intervals, detects black bars (such as 2.39:1 letterbox or 4:3 pillarbox), and crops the output cleanly while protecting dark nighttime scenes.
@@ -29,6 +35,8 @@ Focus runs on macOS (native SwiftUI app or PySide6 Qt GUI) and Windows (PySide6 
 * Codec support covers Auto (fastest hardware encoder), H.264, HEVC (H.265), AV1, and 10-bit Apple ProRes 422 (`yuv422p10le`) with automatic container switching between MP4, MKV, and MOV.
 * Hardware acceleration detects and uses Apple VideoToolbox on macOS, NVIDIA NVENC, Intel QuickSync, or AMD AMF on Windows.
 * Target-volume scratch storage places temporary render chunks directly on the destination drive rather than filling up the internal boot disk.
+* Interrupted renders continue with the clips that were already finished, also after a crash or a full disk.
+* A size limit lowers the bitrate to fit and splits the scenepack into parts when the picture would suffer.
 * Checkpoint loader lets you load previously saved scan results (`last_scan_checkpoint.json`) and render or adjust them without re-scanning the video.
 * Sleep prevention keeps macOS and Windows awake during long batch scans and encoding runs.
 
@@ -126,6 +134,8 @@ Focus is licensed under the Focus Source-Available Non-Commercial License.
 * No paid SaaS: you may not host or run Focus as a paid cloud service or commercial processing backend.
 
 See the [LICENSE](LICENSE) file for the full license terms.
+
+The packages also contain FFmpeg and other third-party software under their own licenses, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Disclaimer
 

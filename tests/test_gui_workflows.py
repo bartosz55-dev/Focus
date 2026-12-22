@@ -143,5 +143,125 @@ class TestQtWorkflows(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "alive"), result.stderr[-400:])
 
 
+class TestClipSelectionInTheWindow(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = Path(folder.name)
+        self.video = self.dir / "Show - 01.mp4"
+        self.video.write_bytes(b"x")
+        self.window = gui.FocusApp()
+        self.addCleanup(self.window.close)
+        self.window.set_selected_video_files([str(self.video)])
+        self.clips = [(str(self.video), i * 10.0, i * 10.0 + 4.0, 0.5) for i in range(4)]
+        base = {"company": "group", "together": False, "text": False, "logo": False, "repeat_of": None}
+        self.ratings = [{**base, "score": 40, "selected": True}, {**base, "score": 90, "company": "solo", "selected": True},
+                        {**base, "score": 70, "text": True, "selected": False}, {**base, "score": 80, "repeat_of": 1, "selected": True}]
+        self.panel = self.window.selection_panel
+        self.panel.load({"rate_clips": True, "keep": "all", "company": "any"})
+
+    def show(self):
+        self.window._on_show_review_checklist(self.clips, [None] * 4, self.ratings)
+
+    def checked(self):
+        return [box.isChecked() for _, box in self.window.review_checkboxes]
+
+    def test_rules_change_the_checkmarks_without_a_new_scan(self):
+        self.show()
+        self.assertEqual(self.checked(), [True, True, False, True])
+        self.panel.combo_keep.setCurrentIndex(1)
+        self.panel.spin_clips.setValue(2)
+        self.assertEqual(self.checked(), [False, True, False, True])
+        self.panel.chk_repeats.setChecked(True)
+        self.assertEqual(self.checked(), [False, True, True, False])
+        self.panel.combo_company.setCurrentIndex(1)
+        self.assertEqual(self.checked(), [False, True, False, False])
+        self.assertIn("90", self.window.table_review.item(1, 5).text())
+
+    def test_unrated_scans_keep_their_checkmarks(self):
+        self.window._on_show_review_checklist(self.clips, [None] * 4)
+        self.panel.combo_company.setCurrentIndex(1)
+        self.assertEqual(self.checked(), [True] * 4)
+
+    def test_typed_times_move_the_clip_and_are_saved(self):
+        self.show()
+        table = self.window.table_review
+        table.item(1, 2).setText("11,5")
+        table.item(1, 3).setText("nonsense")
+        table.item(2, 3).setText("3")
+        self.assertEqual(self.window.review_checkboxes[1][0], (str(self.video), 11.5, 14.0, 0.5))
+        self.assertEqual([table.item(1, c).text() for c in (2, 3, 4)], ["11.50s", "14.00s", "2.50s"])
+        self.assertEqual(table.item(2, 3).text(), "24.00s")
+        saved = json.loads((gui.get_app_support_dir() / gui.SCAN_CHECKPOINT_NAME).read_text())["intervals"]
+        self.assertEqual((saved[1]["start"], saved[1]["score"], saved[2]["selected"]), (11.5, 90, False))
+
+    def test_trimming_in_the_preview(self):
+        self.show()
+        with patch.object(gui, "TrimDialog") as dialog:
+            dialog.return_value.exec.return_value = gui.QDialog.DialogCode.Accepted
+            dialog.return_value.times.return_value = (9.0, 15.0)
+            self.window._open_mini_preview(1)
+        self.assertEqual(self.window.review_checkboxes[1][0][1:3], (9.0, 15.0))
+
+    def test_scan_and_render_get_the_options(self):
+        self.window.set_reference_images([str(self.video)], show_toast=False)
+        self.window.output_path_str = str(self.dir / "out.mp4")
+        self.panel.combo_keep.setCurrentIndex(2)
+        self.panel.spin_minutes.setValue(1.5)
+        self.panel.spin_size.setValue(2.5)
+        self.panel.set_companion("partner.png")
+        with patch.object(gui, "ScanWorker") as scan:
+            self.window.start_scan()
+        self.assertEqual(scan.call_args.kwargs["selection"]["best_minutes"], 1.5)
+        self.assertEqual(scan.call_args.kwargs["companion_image"], "partner.png")
+        self.window.scan_worker = None
+        self.window._set_busy(False)
+        self.show()
+        with patch.object(gui, "RenderWorker") as render:
+            render.return_value.isRunning.return_value = False
+            self.window.start_render()
+        self.assertEqual(render.call_args.kwargs["max_size_gb"], 2.5)
+        self.assertEqual(json.loads((Path.home() / ".focus_settings.json").read_text())["max_size_gb"], 2.5)
+
+    def test_saved_character_is_shown_by_name_and_names_the_file(self):
+        from PIL import Image
+        Image.new("RGB", (64, 64), "red").save(self.dir / "x.png")
+        image = gui.sg_engine.CharacterLibrary.save("Light Yagami", self.dir / "x.png", "Anime")
+        self.addCleanup(gui.sg_engine.CharacterLibrary.delete, "Light Yagami")
+        self.window._use_saved_character(str(image), "Anime")
+        self.assertEqual(self.window.current_mode, "Anime")
+        self.assertIn("Light Yagami", self.window.lbl_image_path.text())
+        self.assertEqual(self.window._character_name(), "Light Yagami")
+
+    def test_interrupted_render_is_offered_and_continued(self):
+        job = {"output": str(self.dir / "big.mp4"), "done": 3, "total": 9, "folder": "f", "missing": ["/gone.mkv"],
+               "clips": [{"source": str(self.video), "start": 1.0, "end": 2.0, "avg_x": 0.5}],
+               "options": {"aspect_ratio": "16:9 Original", "audio_track_index": 1, "max_size_gb": None}}
+        self.window.resume_bar.show_job(job)
+        self.assertIn("3", self.window.resume_bar.label.text())
+        with patch.object(gui, "find_unfinished_render", return_value=job), patch.object(gui, "RenderWorker") as render:
+            render.return_value.isRunning.return_value = False
+            with patch.object(QMessageBox, "warning") as warning:
+                self.window.resume_bar.btn_continue.click()
+            warning.assert_called_once()
+            render.assert_not_called()
+            job["missing"] = []
+            self.window.resume_bar.btn_continue.click()
+        self.assertEqual(render.call_args.args[2], [(str(self.video), 1.0, 2.0, 0.5)])
+        self.assertEqual(render.call_args.kwargs["audio_track_index"], 1)
+
+    def test_parts_do_not_change_the_chosen_file_name(self):
+        self.window.output_path_str = str(self.dir / "pack.mp4")
+        with patch.object(QMessageBox, "information"):
+            self.window._on_render_complete(str(self.dir / "pack_part1.mp4"), 3)
+        self.assertEqual(self.window.output_path_str, str(self.dir / "pack.mp4"))
+
+    def test_phone_preset_and_custom_presets_carry_the_selection(self):
+        self.window._apply_phone_preset()
+        self.assertEqual(self.panel.max_size_gb, 4.0)
+        self.assertIn("MP4", self.window.combo_container.currentText())
+        self.assertTrue(self.window.combo_video_codec.currentText().startswith("H.264"))
+
+
 if __name__ == "__main__":
     unittest.main()

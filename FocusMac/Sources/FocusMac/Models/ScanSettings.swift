@@ -168,6 +168,10 @@ public struct ScanSettings: Codable, Sendable {
     public var autoCrop: Bool = true
     public var preventSleep: Bool = true
     public var tolerance: Double = 0.6
+    public var rateClips: Bool = true
+    public var selection = ClipSelectionRules()
+    /// Largest size of the finished file; 0 means no limit.
+    public var maxSizeGB: Double = 0
 
     public init() {}
 
@@ -204,6 +208,9 @@ public struct ScanSettings: Codable, Sendable {
         read(.autoCrop, &autoCrop)
         read(.preventSleep, &preventSleep)
         read(.tolerance, &tolerance)
+        read(.rateClips, &rateClips)
+        read(.selection, &selection)
+        read(.maxSizeGB, &maxSizeGB)
         // The audio track belongs to one particular file and is not carried over
     }
 

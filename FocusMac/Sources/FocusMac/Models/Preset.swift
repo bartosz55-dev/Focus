@@ -57,7 +57,15 @@ public enum PresetManager {
             "export_xml": settings.exportXml,
             "snap_cuts": settings.snapCuts,
             "audio_normalize": settings.audioNormalize,
-            "deinterlace": settings.deinterlace
+            "deinterlace": settings.deinterlace,
+            "rate_clips": settings.rateClips,
+            "keep": settings.selection.limit.rawValue,
+            "best_clips": settings.selection.bestClips,
+            "best_minutes": settings.selection.bestMinutes,
+            "company": settings.selection.company.rawValue,
+            "skip_repeats": settings.selection.skipRepeats,
+            "skip_text": settings.selection.skipText,
+            "max_size_gb": settings.maxSizeGB
         ]
         presets[name] = dict
         do {

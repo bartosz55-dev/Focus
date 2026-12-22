@@ -35,8 +35,8 @@ class QtQueueProxy(QObject):
     gallery_error_signal = Signal(str)
     gallery_results_signal = Signal(list)
     gallery_cancelled_signal = Signal(list)
-    show_review_signal = Signal(list, list)  # intervals, thumbnails (PIL images)
-    render_complete_signal = Signal(str)
+    show_review_signal = Signal(list, list, list)  # intervals, thumbnails (PIL images), ratings
+    render_complete_signal = Signal(str, int)  # file, number of parts
     error_signal = Signal(str)
     audio_tracks_signal = Signal(list)
     cancelled_signal = Signal()
@@ -66,9 +66,9 @@ class QtQueueProxy(QObject):
                 self.gallery_cancelled_signal.emit(item[1])
             elif tag == "show_review_checklist" and len(item) >= 2:
                 intervals, thumbs = item[1]
-                self.show_review_signal.emit(intervals, thumbs)
+                self.show_review_signal.emit(intervals, thumbs, item[2] if len(item) > 2 else [])
             elif tag == "render_complete" and len(item) >= 2:
-                self.render_complete_signal.emit(str(item[1]))
+                self.render_complete_signal.emit(str(item[1]), len(item[2]) if len(item) > 2 else 1)
             elif tag == "error" and len(item) >= 2:
                 self.error_signal.emit(str(item[1]))
             elif tag == "audio_tracks" and len(item) >= 2:
@@ -87,10 +87,13 @@ class ScanWorker(QThread):
                  mode: str, queue_proxy: QtQueueProxy,
                  skip_intro: bool = False, skip_outro: bool = False,
                  intro_mode: str = "Auto Chapters", intro_duration: float = 90.0,
-                 snap_to_shots: bool = True, tolerance: float = 0.6, audio_track_index: int = 0):
+                 snap_to_shots: bool = True, tolerance: float = 0.6, audio_track_index: int = 0,
+                 selection: Optional[dict] = None, companion_image: Any = None):
         super().__init__()
         self.video_path = video_path
         self.queue_proxy = queue_proxy
+        self.selection = selection  # rules for the rated clips, None leaves them unrated
+        self.companion_image = companion_image
         self.scan_options = dict(
             ref_image_path=image_path, padding_before=pad_before, padding_after=pad_after,
             max_gap_tolerance=max_gap, min_scene_duration=min_scene,
@@ -112,8 +115,13 @@ class ScanWorker(QThread):
             source = parse_video_paths(self.video_path)[0]
             clips = [it if len(it) >= 4 else (str(source), *it) for it in intervals]
             thumbnails = self.generator_instance.extract_thumbnails(clips)
+            ratings = []
+            if self.selection is not None:
+                reports, keep = self.generator_instance.rate_and_select(
+                    self.video_path, clips, self.scan_options["ref_image_path"], self.companion_image, **self.selection)
+                ratings = [dict(report, selected=kept) for report, kept in zip(reports, keep)]
             self.queue_proxy.put(("progress", 1.0, "Scan Complete"))
-            self.queue_proxy.put(("show_review_checklist", (clips, thumbnails)))
+            self.queue_proxy.put(("show_review_checklist", (clips, thumbnails), ratings))
         except OperationCancelled:
             self.queue_proxy.put(("cancelled", None))
         except Exception as e:
@@ -174,7 +182,8 @@ class RenderWorker(QThread):
                  output_path: str, aspect_ratio: str, queue_proxy: QtQueueProxy, audio_track_index: int = 0, export_quality: str = "Medium",
                  video_codec: str = "auto", container_format: str = "auto",
                  export_clips_folder: bool = False, auto_crop_black_bars: bool = True, export_timeline_xml: bool = True,
-                 audio_normalize: bool = False, deinterlace: bool = False, export_fps: Optional[float] = None):
+                 audio_normalize: bool = False, deinterlace: bool = False, export_fps: Optional[float] = None,
+                 max_size_gb: Optional[float] = None):
         super().__init__()
         self.generator_instance = generator_instance
         self.video_path = video_path
@@ -192,10 +201,10 @@ class RenderWorker(QThread):
         self.audio_normalize = audio_normalize
         self.deinterlace = deinterlace
         self.export_fps = export_fps
+        self.max_size_gb = max_size_gb
 
-    def cancel(self):
-        if hasattr(self, 'generator_instance') and self.generator_instance and hasattr(self.generator_instance, 'cancel'):
-            self.generator_instance.cancel()
+    def cancel(self, keep_finished: bool = False):
+        self.generator_instance.cancel(keep_finished=keep_finished)
 
     def run(self):
         try:
@@ -210,10 +219,11 @@ class RenderWorker(QThread):
                 export_timeline_xml=self.export_timeline_xml,
                 audio_normalize=self.audio_normalize,
                 deinterlace=self.deinterlace,
-                export_fps=self.export_fps
+                export_fps=self.export_fps,
+                max_size_gb=self.max_size_gb
             )
             self.queue_proxy.put(("progress", 1.0, "Render Complete!"))
-            self.queue_proxy.put(("render_complete", str(result)))
+            self.queue_proxy.put(("render_complete", str(result), self.generator_instance.last_outputs))
         except OperationCancelled:
             self.queue_proxy.put(("cancelled", None))
         except Exception as e:

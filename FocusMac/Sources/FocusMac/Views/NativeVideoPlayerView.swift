@@ -1,21 +1,45 @@
 import SwiftUI
 import AVKit
 
+/// Plays one clip and lets its start and end be corrected.
 public struct NativeVideoPlayerView: View {
     public let clip: ClipInterval
     public let videoURL: URL?
-    public var audioTrack: Int = 0
-    public let onDismiss: () -> Void
+    public var audioTrack: Int
+    let labels: (String) -> String
+    let onTrim: (Double, Double) -> Void
+    let onDismiss: () -> Void
 
     @State private var player: AVPlayer?
     @State private var problem: String?
     @State private var renderer = ClipPreviewRenderer()
+    @State private var start: Double
+    @State private var end: Double
+    /// Second of the source video at which the player's file begins.
+    @State private var offset: Double = 0
+
+    /// Extra material around a converted clip, so it can be made longer as well.
+    private static let margin = 5.0
+
+    public init(clip: ClipInterval, videoURL: URL?, audioTrack: Int = 0, labels: @escaping (String) -> String = { $0 },
+                onTrim: @escaping (Double, Double) -> Void = { _, _ in }, onDismiss: @escaping () -> Void) {
+        self.clip = clip
+        self.videoURL = videoURL
+        self.audioTrack = audioTrack
+        self.labels = labels
+        self.onTrim = onTrim
+        self.onDismiss = onDismiss
+        _start = State(initialValue: clip.start)
+        _end = State(initialValue: clip.end)
+    }
+
+    private var isChanged: Bool { start != clip.start || end != clip.end }
 
     public var body: some View {
         VStack(spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Clip Preview: \(String(format: "%.2fs - %.2fs (%.2fs)", clip.start, clip.end, clip.duration))")
+                    Text("Clip Preview: \(String(format: "%.2fs - %.2fs (%.2fs)", start, end, end - start))")
                         .font(.system(size: 13, weight: .bold))
                     Text(videoURL?.lastPathComponent ?? "")
                         .font(.system(size: 10))
@@ -24,10 +48,23 @@ public struct NativeVideoPlayerView: View {
                         .truncationMode(.middle)
                 }
                 Spacer()
-                Button("Done", action: onDismiss)
+                if isChanged {
+                    Button(labels("trim_reset")) {
+                        (start, end) = (clip.start, clip.end)
+                        replay()
+                    }
+                    .controlSize(.small)
+                }
+                Button(isChanged ? labels("trim_save") : "Done") {
+                    if isChanged { onTrim(start, end) }
+                    onDismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+                .tint(.purple)
+                .controlSize(.small)
+                Button("Cancel", action: onDismiss)
                     .keyboardShortcut(.cancelAction)
-                    .buttonStyle(.borderedProminent)
-                    .tint(.purple)
                     .controlSize(.small)
             }
             .padding(.horizontal, 16)
@@ -47,9 +84,24 @@ public struct NativeVideoPlayerView: View {
             }
             .frame(maxWidth: .infinity, minHeight: 270, maxHeight: .infinity)
             .padding(.horizontal, 16)
+
+            HStack(spacing: 8) {
+                edge(labels("trim_start"), value: start) { start = min(max(0, $0), end - 0.1) }
+                Spacer()
+                Button {
+                    replay()
+                } label: {
+                    Label(labels("trim_play"), systemImage: "play.fill")
+                }
+                Spacer()
+                edge(labels("trim_end"), value: end) { end = max($0, start + 0.1) }
+            }
+            .controlSize(.small)
+            .disabled(player == nil)
+            .padding(.horizontal, 16)
         }
         .padding(.bottom, 16)
-        .frame(width: 640, height: 440)
+        .frame(width: 680, height: 490)
         .background(.ultraThinMaterial)
         .task {
             await prepare()
@@ -61,29 +113,47 @@ public struct NativeVideoPlayerView: View {
         }
     }
 
+    /// Small steps either way, or the moment the player stands at.
+    private func edge(_ title: String, value: Double, set: @escaping (Double) -> Void) -> some View {
+        HStack(spacing: 4) {
+            Button("-0.1") { set(value - 0.1); replay() }
+            Button(title) {
+                if let time = player?.currentTime().seconds, time.isFinite { set(((time + offset) * 100).rounded() / 100) }
+            }
+            .help(labels("trim_help"))
+            Button("+0.1") { set(value + 0.1); replay() }
+        }
+    }
+
     private func prepare() async {
         guard let videoURL, FileManager.default.fileExists(atPath: videoURL.path) else {
             problem = "The source video is not available. Is the drive connected?"
             return
         }
         if (try? await AVURLAsset(url: videoURL).load(.isPlayable)) == true {
-            play(videoURL, from: clip.start, to: clip.end)
-        } else if let rendered = await renderer.render(source: videoURL, start: clip.start, duration: clip.end - clip.start, audioTrack: audioTrack) {
-            play(rendered, from: 0, to: nil)
+            open(videoURL, startingAt: 0)
+            return
+        }
+        let from = max(0, clip.start - Self.margin)
+        if let rendered = await renderer.render(source: videoURL, start: from, duration: clip.end + Self.margin - from, audioTrack: audioTrack) {
+            open(rendered, startingAt: from)
         } else if !Task.isCancelled {
             problem = "This clip cannot be previewed."
         }
     }
 
-    private func play(_ url: URL, from start: Double, to end: Double?) {
-        let item = AVPlayerItem(url: url)
-        if let end {
-            item.forwardPlaybackEndTime = CMTime(seconds: end, preferredTimescale: 600)
-        }
-        let newPlayer = AVPlayer(playerItem: item)
-        newPlayer.seek(to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-        newPlayer.play()
-        player = newPlayer
+    private func open(_ url: URL, startingAt position: Double) {
+        offset = position
+        player = AVPlayer(url: url)
+        replay()
+    }
+
+    /// Plays from the start to the end of the clip as it is set now.
+    private func replay() {
+        guard let player else { return }
+        player.currentItem?.forwardPlaybackEndTime = CMTime(seconds: end - offset, preferredTimescale: 600)
+        player.seek(to: CMTime(seconds: start - offset, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        player.play()
     }
 }
 

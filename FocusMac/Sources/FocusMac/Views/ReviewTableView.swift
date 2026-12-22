@@ -54,7 +54,7 @@ public struct ReviewTableView: View {
                 ScrollView {
                     LazyVStack(spacing: 6) {
                         ForEach($appState.detectedClips) { $clip in
-                            ClipRowView(clip: $clip, accentColor: appState.accentColor) {
+                            ClipRowView(clip: $clip, appState: appState, accentColor: appState.accentColor) {
                                 appState.previewClip = clip
                             }
                         }
@@ -69,7 +69,18 @@ public struct ReviewTableView: View {
 
 struct ClipRowView: View {
     @Binding var clip: ClipInterval
+    @ObservedObject var appState: AppState
     let accentColor: Color
+
+    private var tags: [String] {
+        var tags: [String] = []
+        if clip.company == "solo" { tags.append(appState.localized("tag_solo")) }
+        if clip.together { tags.append(appState.localized("tag_together")) }
+        if clip.repeatOf != nil { tags.append(appState.localized("tag_repeat")) }
+        if clip.hasText { tags.append(appState.localized("tag_text")) }
+        if clip.hasLogo { tags.append(appState.localized("tag_logo")) }
+        return tags
+    }
     let onPreview: () -> Void
 
     var body: some View {
@@ -107,17 +118,32 @@ struct ClipRowView: View {
                     Text("End: \(String(format: "%.2fs", clip.end))")
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
+                    ForEach(tags, id: \.self) { tag in
+                        Text(tag)
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    }
                 }
             }
 
             Spacer()
+
+            if let score = clip.score {
+                Text("\(score)")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundColor(score >= 75 ? .green : (score >= 50 ? .orange : .secondary))
+                    .frame(width: 30, alignment: .trailing)
+                    .help(appState.localized("score_help"))
+            }
 
             Text("\(String(format: "%.2fs", clip.duration))")
                 .font(.system(size: 11, weight: .bold))
                 .foregroundColor(accentColor)
                 .frame(width: 55, alignment: .trailing)
 
-            Button("▶️ Preview") {
+            Button("▶️ Preview / Trim") {
                 onPreview()
             }
             .buttonStyle(.bordered)
