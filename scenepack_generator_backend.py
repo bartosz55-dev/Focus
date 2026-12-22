@@ -11,21 +11,24 @@ import tempfile
 import shutil
 import logging
 import threading
-import queue
 import time
 import platform
 import zipfile
 import gzip
-import multiprocessing
-from typing import List, Tuple, Any, Optional, Dict, Union, Set, Callable
+import functools
+import math
+import unicodedata
+from bisect import bisect_left, bisect_right
+from collections import deque
+from fractions import Fraction
+from typing import List, Tuple, Any, Optional, Dict, Union, Callable
 import urllib.request
 import json
 import numpy as np
-import concurrent.futures
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from PIL import Image, ImageDraw
-import wave
+from concurrent.futures import ThreadPoolExecutor
+from PIL import Image, ImageOps
 import re
+import ssl
 import gc
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
@@ -88,6 +91,81 @@ def safe_face_distance(face_encodings, face_to_compare):
         except Exception as e:
             logging.debug(f"safe_face_distance exception: {e}")
             return np.empty(0)
+
+
+class OperationCancelled(Exception):
+    """Raised inside the pipeline after the user cancels. Not a failure, so callers must not report it as one."""
+
+
+def write_json_atomic(path: Union[str, Path], data: Any, **dump_kwargs: Any) -> None:
+    """Writes JSON through a temporary file, so a crash never leaves a truncated original behind."""
+    path = Path(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, **dump_kwargs)
+        os.replace(tmp_name, path)
+    except BaseException:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def make_picture_dir(prefix: str) -> Path:
+    """
+    New temporary folder for pictures that stay on screen after the scan that made them. Nothing tells
+    when they are last needed, so folders left from earlier days go now (Windows never empties %TEMP%).
+    """
+    for old in Path(tempfile.gettempdir()).glob(f"{prefix}*"):
+        try:
+            if time.time() - old.stat().st_mtime > 2 * 86400:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass  # another Focus was faster
+    return Path(tempfile.mkdtemp(prefix=prefix))
+
+
+def get_app_support_dir() -> Path:
+    """Per-user data folder shared by the engine and both interfaces (FFmpeg, models, scan checkpoint)."""
+    if platform.system() == "Windows":
+        return Path(os.environ.get("APPDATA", os.path.expanduser("~"))) / "Focus"
+    if platform.system() == "Darwin":
+        return Path.home() / "Library" / "Application Support" / "Focus"
+    return Path.home() / ".local" / "share" / "Focus"
+
+
+SCAN_CHECKPOINT_NAME = "last_scan_checkpoint.json"
+VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".mkv", ".avi", ".webm", ".flv", ".ts"}
+
+
+def apply_container_extension(path: Union[str, Path], ext: str) -> Path:
+    """Gives the path the container's extension without eating dots that belong to the name ('Show.S01' stays intact)."""
+    path = Path(path)
+    ext = f".{ext.lower().lstrip('.')}"
+    if path.suffix.lower() in VIDEO_EXTENSIONS:
+        return path if path.suffix.lower() == ext else path.with_suffix(ext)
+    return path.with_name(path.name + ext)
+
+
+def fps_to_fraction(fps: float) -> Fraction:
+    """Exact rational frame rate; NTSC rates come back as n*1000/1001 instead of a rounded decimal."""
+    if not fps or not math.isfinite(fps) or fps <= 0:
+        return Fraction(24)
+    if round(fps) >= 1 and abs(fps - round(fps)) < 0.001:
+        return Fraction(round(fps))
+    ntsc = Fraction(round(fps * 1.001) * 1000, 1001)
+    if ntsc > 0 and abs(float(ntsc) - fps) < 0.011:
+        return ntsc
+    return Fraction(fps).limit_denominator(1001)
+
+
+def iter_clips(intervals: List[Any], default_path: Union[str, Path]):
+    """Yields (source, start, end) for both (start, end, ...) and (source, start, end, avg_x) intervals."""
+    for item in intervals:
+        if len(item) >= 4 and isinstance(item[0], (str, Path)):
+            yield Path(item[0]), float(item[1]), float(item[2])
+        elif len(item) >= 2:
+            yield Path(default_path), float(item[0]), float(item[1])
 
 
 
@@ -303,7 +381,7 @@ setup_crash_logger()
 # Initialize OpenCV OpenCL GPU Acceleration
 init_gpu_acceleration()
 
-APP_VERSION = "v2.4.3"
+APP_VERSION = "v2.4.4"
 STUDIO_AUDIO_BITRATE = "320k"
 
 
@@ -409,17 +487,19 @@ def generate_scene_standard_filename(
     return filename
 
 
+def frames_to_smpte(total_frames: int, fps: float = 24.0) -> str:
+    """Formats a frame count as non-drop SMPTE timecode (HH:MM:SS:FF)."""
+    timebase = max(1, int(round(fps)))
+    total_frames = max(0, int(total_frames))
+    total_sec, ff = divmod(total_frames, timebase)
+    total_min, ss = divmod(total_sec, 60)
+    hh, mm = divmod(total_min, 60)
+    return f"{hh:02d}:{mm:02d}:{ss:02d}:{ff:02d}"
+
+
 def seconds_to_smpte(seconds: float, fps: float = 24.0) -> str:
     """Converts a duration in seconds into SMPTE timecode (HH:MM:SS:FF)."""
-    timebase_int = max(1, int(round(fps)))
-    total_frames = max(0, int(round(seconds * fps)))
-    ff = total_frames % timebase_int
-    total_sec = total_frames // timebase_int
-    ss = total_sec % 60
-    total_min = total_sec // 60
-    mm = total_min % 60
-    hh = total_min // 60
-    return f"{hh:02d}:{mm:02d}:{ss:02d}:{ff:02d}"
+    return frames_to_smpte(int(round(seconds * fps)), fps)
 
 
 def seconds_to_hms(seconds: float) -> str:
@@ -438,161 +518,136 @@ def generate_premiere_xml(
     intervals: List[Any],
     output_xml_path: Union[str, Path],
     fps: float = 24.0,
-    sequence_name: Optional[str] = None
+    sequence_name: Optional[str] = None,
+    has_audio: bool = True
 ) -> str:
     """
-    Generates an industry-standard Apple Final Cut Pro XML (xmeml version 4) timeline file.
-    Allows video editors in Adobe Premiere Pro, DaVinci Resolve, and Final Cut Pro
-    to import all cut points directly into their timeline without re-encoding.
-    Supports both single-video scenepacks and multi-episode batch intervals.
+    Generates a Final Cut Pro XML (xmeml version 4) timeline with every clip cut from its source file.
+    Opens in Premiere Pro and DaVinci Resolve without re-encoding. Works for one video or many episodes;
+    in/out points use each file's own frame rate, timeline positions use `fps`.
     """
     v_path = Path(video_path)
     if fps <= 0:
         fps = 24.0
 
-    timebase_int = int(round(fps))
-    ntsc_str = "TRUE" if any(abs(fps - target) < 0.05 for target in (23.976, 29.97, 59.94)) else "FALSE"
+    def add_rate(parent: ET.Element, rate: float) -> None:
+        rate_el = ET.SubElement(parent, "rate")
+        ET.SubElement(rate_el, "timebase").text = str(int(round(rate)))
+        ET.SubElement(rate_el, "ntsc").text = "TRUE" if fps_to_fraction(rate).denominator == 1001 else "FALSE"
 
-    valid_clips = []
-    unique_files: Dict[str, Dict[str, Any]] = {}
-    total_seq_frames = 0
-
-    for it in intervals:
-        if len(it) >= 4 and isinstance(it[0], (str, Path)):
-            c_path = Path(it[0])
-            s_sec = float(it[1])
-            e_sec = float(it[2])
-        elif len(it) >= 2:
-            c_path = v_path
-            s_sec = float(it[0])
-            e_sec = float(it[1])
-        else:
-            continue
-
-        p_key = str(c_path.resolve() if c_path.exists() else c_path)
-        if p_key not in unique_files:
-            w, h, fc = 1920, 1080, 100000
-            if c_path.exists():
-                try:
-                    cap = cv2.VideoCapture(str(c_path))
-                    if cap.isOpened():
-                        cw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-                        ch = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                        cfc = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-                        if cw > 0 and ch > 0:
-                            w, h = cw, ch
-                        if cfc > 0:
-                            fc = cfc
-                    cap.release()
-                except Exception:
-                    pass
-
-            uri = c_path.resolve().as_uri() if c_path.exists() else c_path.as_uri()
-            pathurl = "file://localhost/" + uri[8:] if uri.startswith("file:///") else uri
-            file_id = f"file-{len(unique_files) + 1}"
-            unique_files[p_key] = {
-                "id": file_id,
-                "path": c_path,
-                "name": c_path.name,
-                "pathurl": pathurl,
-                "width": w,
-                "height": h,
-                "duration": fc
+    files: Dict[str, Dict[str, Any]] = {}
+    clips = []
+    for c_path, s_sec, e_sec in iter_clips(intervals, v_path):
+        key = str(c_path.resolve())
+        meta = files.get(key)
+        if meta is None:
+            meta = {
+                "id": f"file-{len(files) + 1}", "name": c_path.name,
+                "pathurl": Path(key).as_uri().replace("file:///", "file://localhost/", 1),
+                "width": 1920, "height": 1080, "duration": 100000, "fps": fps, "written": False
             }
+            files[key] = meta
+            if c_path.exists():
+                cap = cv2.VideoCapture(str(c_path))
+                try:
+                    if cap.isOpened():
+                        width, height = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                        frame_count, file_fps = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)), float(cap.get(cv2.CAP_PROP_FPS))
+                        if width > 0 and height > 0:
+                            meta["width"], meta["height"] = width, height
+                        if frame_count > 0:
+                            meta["duration"] = frame_count
+                        if 1.0 <= file_fps <= 240.0:
+                            meta["fps"] = file_fps
+                except Exception as e:
+                    logging.debug(f"Could not read '{c_path.name}' for the timeline: {e}")
+                finally:
+                    cap.release()
 
-        file_meta = unique_files[p_key]
-        in_frame = max(0, int(round(s_sec * fps)))
-        out_frame = max(in_frame + 1, int(round(e_sec * fps)))
-        dur = out_frame - in_frame
-        valid_clips.append((file_meta, in_frame, out_frame, dur))
-        total_seq_frames += dur
+        in_frame = max(0, int(round(s_sec * meta["fps"])))
+        out_frame = max(in_frame + 1, int(round(e_sec * meta["fps"])))
+        length = max(1, int(round((out_frame - in_frame) / meta["fps"] * fps)))
+        clips.append((meta, in_frame, out_frame, length))
 
-    first_meta = next(iter(unique_files.values())) if unique_files else {"width": 1920, "height": 1080}
-    seq_w = first_meta["width"]
-    seq_h = first_meta["height"]
+    first = next(iter(files.values()), {"width": 1920, "height": 1080})
 
     xmeml = ET.Element("xmeml", version="4")
     seq = ET.SubElement(xmeml, "sequence")
-    seq_name = sequence_name or f"Focus Cuts - {v_path.stem}"
-    ET.SubElement(seq, "name").text = seq_name
-    ET.SubElement(seq, "duration").text = str(total_seq_frames)
+    ET.SubElement(seq, "name").text = sequence_name or f"Focus Cuts - {v_path.stem}"
+    ET.SubElement(seq, "duration").text = str(sum(c[3] for c in clips))
+    add_rate(seq, fps)
 
-    rate_el = ET.SubElement(seq, "rate")
-    ET.SubElement(rate_el, "timebase").text = str(timebase_int)
-    ET.SubElement(rate_el, "ntsc").text = ntsc_str
+    media = ET.SubElement(seq, "media")
+    video_el = ET.SubElement(media, "video")
+    sc = ET.SubElement(ET.SubElement(video_el, "format"), "samplecharacteristics")
+    ET.SubElement(sc, "width").text = str(first["width"])
+    ET.SubElement(sc, "height").text = str(first["height"])
+    ET.SubElement(sc, "pixelaspectratio").text = "square"
+    add_rate(sc, fps)
 
-    media_el = ET.SubElement(seq, "media")
-    video_el = ET.SubElement(media_el, "video")
+    # One video track plus the left and right channel of the source, linked so they move together
+    tracks = [("video", 1, ET.SubElement(video_el, "track"))]
+    if has_audio:
+        audio_el = ET.SubElement(media, "audio")
+        for channel in (1, 2):
+            tracks.append(("audio", channel, ET.SubElement(
+                audio_el, "track", currentExplodedTrackIndex=str(channel - 1),
+                totalExplodedTrackCount="2", premiereTrackType="Stereo")))
 
-    fmt_el = ET.SubElement(video_el, "format")
-    sc_el = ET.SubElement(fmt_el, "samplecharacteristics")
-    ET.SubElement(sc_el, "width").text = str(seq_w)
-    ET.SubElement(sc_el, "height").text = str(seq_h)
-    ET.SubElement(sc_el, "pixelaspectratio").text = "square"
-    sc_rate = ET.SubElement(sc_el, "rate")
-    ET.SubElement(sc_rate, "timebase").text = str(timebase_int)
-    ET.SubElement(sc_rate, "ntsc").text = ntsc_str
+    def add_file(parent: ET.Element, meta: Dict[str, Any]) -> None:
+        file_el = ET.SubElement(parent, "file", id=meta["id"])
+        if meta["written"]:
+            return
+        meta["written"] = True
+        ET.SubElement(file_el, "name").text = meta["name"]
+        ET.SubElement(file_el, "pathurl").text = meta["pathurl"]
+        add_rate(file_el, meta["fps"])
+        ET.SubElement(file_el, "duration").text = str(meta["duration"])
+        file_media = ET.SubElement(file_el, "media")
+        file_sc = ET.SubElement(ET.SubElement(file_media, "video"), "samplecharacteristics")
+        add_rate(file_sc, meta["fps"])
+        ET.SubElement(file_sc, "width").text = str(meta["width"])
+        ET.SubElement(file_sc, "height").text = str(meta["height"])
+        if has_audio:
+            file_audio = ET.SubElement(file_media, "audio")
+            audio_sc = ET.SubElement(file_audio, "samplecharacteristics")
+            ET.SubElement(audio_sc, "depth").text = "16"
+            ET.SubElement(audio_sc, "samplerate").text = "48000"
+            ET.SubElement(file_audio, "channelcount").text = "2"
 
-    v_track = ET.SubElement(video_el, "track")
-    audio_el = ET.SubElement(media_el, "audio")
-    a_track = ET.SubElement(audio_el, "track")
-
-    timeline_pos = 0
-    for idx, (f_meta, in_frame, out_frame, clip_dur) in enumerate(valid_clips, start=1):
-        v_clip = ET.SubElement(v_track, "clipitem", id=f"clipitem-v{idx}")
-        ET.SubElement(v_clip, "name").text = f"{f_meta['name']} [{idx}]"
-        ET.SubElement(v_clip, "duration").text = str(f_meta["duration"])
-        vr = ET.SubElement(v_clip, "rate")
-        ET.SubElement(vr, "timebase").text = str(timebase_int)
-        ET.SubElement(vr, "ntsc").text = ntsc_str
-        ET.SubElement(v_clip, "start").text = str(timeline_pos)
-        ET.SubElement(v_clip, "end").text = str(timeline_pos + clip_dur)
-        ET.SubElement(v_clip, "in").text = str(in_frame)
-        ET.SubElement(v_clip, "out").text = str(out_frame)
-
-        vf = ET.SubElement(v_clip, "file", id=f_meta["id"])
-        ET.SubElement(vf, "name").text = f_meta["name"]
-        ET.SubElement(vf, "pathurl").text = f_meta["pathurl"]
-        vfr = ET.SubElement(vf, "rate")
-        ET.SubElement(vfr, "timebase").text = str(timebase_int)
-        ET.SubElement(vfr, "ntsc").text = ntsc_str
-        ET.SubElement(vf, "duration").text = str(f_meta["duration"])
-        vf_media = ET.SubElement(vf, "media")
-        vf_vid = ET.SubElement(vf_media, "video")
-        vf_sc = ET.SubElement(vf_vid, "samplecharacteristics")
-        ET.SubElement(vf_sc, "width").text = str(f_meta["width"])
-        ET.SubElement(vf_sc, "height").text = str(f_meta["height"])
-
-        a_clip = ET.SubElement(a_track, "clipitem", id=f"clipitem-a{idx}")
-        ET.SubElement(a_clip, "name").text = f"{f_meta['name']} [{idx}]"
-        ET.SubElement(a_clip, "duration").text = str(f_meta["duration"])
-        ar = ET.SubElement(a_clip, "rate")
-        ET.SubElement(ar, "timebase").text = str(timebase_int)
-        ET.SubElement(ar, "ntsc").text = ntsc_str
-        ET.SubElement(a_clip, "start").text = str(timeline_pos)
-        ET.SubElement(a_clip, "end").text = str(timeline_pos + clip_dur)
-        ET.SubElement(a_clip, "in").text = str(in_frame)
-        ET.SubElement(a_clip, "out").text = str(out_frame)
-
-        af = ET.SubElement(a_clip, "file", id=f_meta["id"])
-        ET.SubElement(af, "name").text = f_meta["name"]
-        ET.SubElement(af, "pathurl").text = f_meta["pathurl"]
-        afr = ET.SubElement(af, "rate")
-        ET.SubElement(afr, "timebase").text = str(timebase_int)
-        ET.SubElement(afr, "ntsc").text = ntsc_str
-        ET.SubElement(af, "duration").text = str(f_meta["duration"])
-
-        timeline_pos += clip_dur
+    position = 0
+    for idx, (meta, in_frame, out_frame, length) in enumerate(clips, start=1):
+        ids = [f"clipitem-{kind[0]}{idx}" if kind == "video" else f"clipitem-a{idx}-{channel}" for kind, channel, _ in tracks]
+        for (kind, channel, track), clip_id in zip(tracks, ids):
+            clip = ET.SubElement(track, "clipitem", id=clip_id)
+            if kind == "audio":
+                clip.set("premiereChannelType", "stereo")
+            ET.SubElement(clip, "name").text = f"{meta['name']} [{idx}]"
+            ET.SubElement(clip, "duration").text = str(meta["duration"])
+            add_rate(clip, meta["fps"])
+            ET.SubElement(clip, "start").text = str(position)
+            ET.SubElement(clip, "end").text = str(position + length)
+            ET.SubElement(clip, "in").text = str(in_frame)
+            ET.SubElement(clip, "out").text = str(out_frame)
+            add_file(clip, meta)
+            if kind == "audio":
+                source_track = ET.SubElement(clip, "sourcetrack")
+                ET.SubElement(source_track, "mediatype").text = "audio"
+                ET.SubElement(source_track, "trackindex").text = str(channel)
+            if len(tracks) > 1:
+                for (link_kind, link_channel, _), link_id in zip(tracks, ids):
+                    link = ET.SubElement(clip, "link")
+                    ET.SubElement(link, "linkclipref").text = link_id
+                    ET.SubElement(link, "mediatype").text = link_kind
+                    ET.SubElement(link, "trackindex").text = str(link_channel)
+                    ET.SubElement(link, "clipindex").text = str(idx)
+        position += length
 
     out_p = Path(output_xml_path)
     os.makedirs(str(out_p.parent), exist_ok=True)
-
-    xml_raw = ET.tostring(xmeml, encoding="utf-8")
-    dom = minidom.parseString(xml_raw)
-    pretty_xml = dom.toprettyxml(indent="  ", encoding="utf-8")
+    pretty_xml = minidom.parseString(ET.tostring(xmeml, encoding="utf-8")).toprettyxml(indent="  ", encoding="utf-8")
     with open(out_p, "wb") as f:
         f.write(pretty_xml)
-
     return str(out_p)
 
 
@@ -604,48 +659,39 @@ def generate_edl(
     sequence_name: Optional[str] = None
 ) -> str:
     """
-    Generates an industry-standard CMX 3600 Edit Decision List (.edl) file.
-    Compatible with DaVinci Resolve, Adobe Premiere Pro, Sony Vegas Pro, Final Cut Pro, and Avid Media Composer.
+    Generates a CMX 3600 Edit Decision List (.edl).
+    Works in whole frames, so source and record lengths of an event always agree, and gives every
+    source file its own reel name (at most 8 characters, no spaces) so episodes relink correctly.
     """
     v_path = Path(video_path)
     seq_title = (sequence_name or f"Focus Cuts - {v_path.stem}")[:32].upper()
     if fps <= 0:
         fps = 24.0
 
-    lines = [
-        f"TITLE: {seq_title}",
-        "FCM: NON-DROP FRAME",
-        ""
-    ]
+    reels: Dict[Path, str] = {}
 
-    timeline_sec = 0.0
-    event_idx = 1
-    for it in intervals:
-        if len(it) >= 4 and isinstance(it[0], (str, Path)):
-            clip_path = Path(it[0])
-            s_sec = float(it[1])
-            e_sec = float(it[2])
-        elif len(it) >= 2:
-            clip_path = v_path
-            s_sec = float(it[0])
-            e_sec = float(it[1])
-        else:
-            continue
+    def reel_for(path: Path) -> str:
+        if path not in reels:
+            clean = re.sub(r"[^A-Z0-9]", "", unicodedata.normalize("NFKD", path.stem).upper()) or "AX"
+            name, n = clean[:8], 1
+            while name in reels.values():
+                n += 1
+                name = f"{clean[:8 - len(str(n))]}{n}"
+            reels[path] = name
+        return reels[path]
 
-        dur_sec = max(0.04, e_sec - s_sec)
-        src_in = seconds_to_smpte(s_sec, fps)
-        src_out = seconds_to_smpte(e_sec, fps)
-        dst_in = seconds_to_smpte(timeline_sec, fps)
-        dst_out = seconds_to_smpte(timeline_sec + dur_sec, fps)
-        timeline_sec += dur_sec
-
-        reel_name = (clip_path.stem[:8] or "AX").upper()
-        lines.append(f"{event_idx:03d}  {reel_name:<8} V     C        {src_in} {src_out} {dst_in} {dst_out}")
-        lines.append(f"* FROM CLIP NAME: {clip_path.name}")
-        lines.append(f"{event_idx:03d}  {reel_name:<8} A     C        {src_in} {src_out} {dst_in} {dst_out}")
-        lines.append(f"* FROM CLIP NAME: {clip_path.name}")
+    lines = [f"TITLE: {seq_title}", "FCM: NON-DROP FRAME", ""]
+    record = 0
+    for event, (clip_path, s_sec, e_sec) in enumerate(iter_clips(intervals, v_path), start=1):
+        in_frame = max(0, int(round(s_sec * fps)))
+        out_frame = max(in_frame + 1, int(round(e_sec * fps)))
+        length = out_frame - in_frame
+        times = " ".join(frames_to_smpte(f, fps) for f in (in_frame, out_frame, record, record + length))
+        record += length
+        for channel in ("V", "A"):
+            lines.append(f"{event:03d}  {reel_for(clip_path):<8} {channel}     C        {times}")
+            lines.append(f"* FROM CLIP NAME: {clip_path.name}")
         lines.append("")
-        event_idx += 1
 
     out_p = Path(output_edl_path)
     os.makedirs(str(out_p.parent), exist_ok=True)
@@ -662,35 +708,20 @@ def generate_csv_markers(
     sequence_name: Optional[str] = None
 ) -> str:
     """
-    Generates a standard CSV marker list for Premiere Pro and DaVinci Resolve.
-    Allows video editors to import all character scene points directly onto their existing editing timeline.
+    Generates a CSV marker list for Premiere Pro and DaVinci Resolve, one marker per scene of the
+    finished scenepack. `fps` is the frame rate of the rendered file.
     """
-    v_path = Path(video_path)
     if fps <= 0:
         fps = 24.0
 
     lines = ["Marker Name,Description,In,Out,Duration,Marker Type"]
-    timeline_sec = 0.0
-    for idx, it in enumerate(intervals, start=1):
-        if len(it) >= 4 and isinstance(it[0], (str, Path)):
-            clip_path = Path(it[0])
-            s_sec = float(it[1])
-            e_sec = float(it[2])
-        elif len(it) >= 2:
-            clip_path = v_path
-            s_sec = float(it[0])
-            e_sec = float(it[1])
-        else:
-            continue
-
-        dur_sec = max(0.04, e_sec - s_sec)
-        t_in = seconds_to_smpte(timeline_sec, fps)
-        t_out = seconds_to_smpte(timeline_sec + dur_sec, fps)
-        t_dur = seconds_to_smpte(dur_sec, fps)
-        timeline_sec += dur_sec
-
-        desc = f"Source: {clip_path.name} [{s_sec:.2f}s - {e_sec:.2f}s]"
-        lines.append(f'Scene {idx:03d},"{desc}",{t_in},{t_out},{t_dur},Comment')
+    position = 0
+    for idx, (clip_path, s_sec, e_sec) in enumerate(iter_clips(intervals, video_path), start=1):
+        length = max(1, int(round((e_sec - s_sec) * fps)))
+        times = ",".join(frames_to_smpte(f, fps) for f in (position, position + length, length))
+        position += length
+        name = clip_path.name.replace('"', '""')
+        lines.append(f'Scene {idx:03d},"Source: {name} [{s_sec:.2f}s - {e_sec:.2f}s]",{times},Comment')
 
     out_p = Path(output_csv_path)
     os.makedirs(str(out_p.parent), exist_ok=True)
@@ -705,29 +736,14 @@ def generate_chapters_txt(
     output_txt_path: Union[str, Path]
 ) -> str:
     """
-    Generates a YouTube, Vimeo, and Media Player compatible chapter timestamps list.
-    Video editors and uploaders can paste this directly into video descriptions to create scrubbable chapter markers.
+    Generates a YouTube, Vimeo, and media player compatible chapter list for the finished scenepack.
     """
     lines = []
     timeline_sec = 0.0
-
-    for idx, it in enumerate(intervals, start=1):
-        if len(it) >= 4 and isinstance(it[0], (str, Path)):
-            clip_path = Path(it[0])
-            s_sec = float(it[1])
-            e_sec = float(it[2])
-        elif len(it) >= 2:
-            clip_path = Path(video_path)
-            s_sec = float(it[0])
-            e_sec = float(it[1])
-        else:
-            continue
-
-        dur_sec = max(0.1, e_sec - s_sec)
-        time_str = seconds_to_hms(timeline_sec)
-        dur_str = seconds_to_hms(dur_sec)
+    for idx, (clip_path, s_sec, e_sec) in enumerate(iter_clips(intervals, video_path), start=1):
+        dur_sec = max(0.0, e_sec - s_sec)
         source_str = f" - {clip_path.stem}" if clip_path.stem != Path(video_path).stem else ""
-        lines.append(f"{time_str} Scene {idx:02d} ({dur_str}){source_str}")
+        lines.append(f"{seconds_to_hms(timeline_sec)} Scene {idx:02d} ({seconds_to_hms(dur_sec)}){source_str}")
         timeline_sec += dur_sec
 
     out_p = Path(output_txt_path)
@@ -869,7 +885,7 @@ class SleepInhibitor:
 
 class PresetManager:
     """
-    Manages custom user tuning presets stored in ~/.focus_presets.json.
+    Manages custom user tuning presets stored in ~/.focus_presets.json (shared with the native macOS app).
     Allows saving, retrieving, and deleting personalized configuration profiles.
     """
     PRESETS_FILE = Path.home() / ".focus_presets.json"
@@ -887,33 +903,35 @@ class PresetManager:
         return {}
 
     @classmethod
+    def _store(cls, presets: Dict[str, dict]) -> bool:
+        try:
+            # An unreadable file loads as "no presets"; keep a copy instead of silently replacing it
+            if cls.PRESETS_FILE.exists() and cls.PRESETS_FILE.stat().st_size > 0:
+                try:
+                    json.loads(cls.PRESETS_FILE.read_text(encoding="utf-8"))
+                except ValueError:
+                    shutil.copy2(cls.PRESETS_FILE, cls.PRESETS_FILE.with_suffix(".json.bak"))
+            write_json_atomic(cls.PRESETS_FILE, presets, indent=4)
+            return True
+        except Exception as e:
+            logging.error(f"Failed to write presets file: {e}")
+            return False
+
+    @classmethod
     def save_preset(cls, name: str, preset_data: dict) -> bool:
         if not name or not name.strip():
             return False
-        clean_name = name.strip()
         presets = cls.load_presets()
-        presets[clean_name] = preset_data
-        try:
-            with open(cls.PRESETS_FILE, "w", encoding="utf-8") as f:
-                json.dump(presets, f, indent=4)
-            return True
-        except Exception as e:
-            logging.error(f"Failed to save preset '{clean_name}': {e}")
-            return False
+        presets[name.strip()] = preset_data
+        return cls._store(presets)
 
     @classmethod
     def delete_preset(cls, name: str) -> bool:
         presets = cls.load_presets()
-        if name in presets:
-            del presets[name]
-            try:
-                with open(cls.PRESETS_FILE, "w", encoding="utf-8") as f:
-                    json.dump(presets, f, indent=4)
-                return True
-            except Exception as e:
-                logging.error(f"Failed to delete preset '{name}': {e}")
-                return False
-        return False
+        if name not in presets:
+            return False
+        del presets[name]
+        return cls._store(presets)
 
 
 class PlatformManager:
@@ -1023,6 +1041,7 @@ class SystemTelemetry:
     Provides diagnostic profiling for log streams, crash reports, and studio banners.
     """
     @staticmethod
+    @functools.lru_cache(maxsize=1)
     def get_cpu_brand() -> str:
         try:
             if sys.platform == "darwin":
@@ -1082,17 +1101,18 @@ class SystemTelemetry:
             return "Available"
 
     @staticmethod
+    @functools.lru_cache(maxsize=1)
     def get_hardware_encoders() -> str:
         encoders = []
         try:
             ffmpeg = PlatformManager.get_ffmpeg_safe_path("ffmpeg")
-            out = subprocess.check_output([ffmpeg, "-encoders"], stderr=subprocess.DEVNULL).decode(errors="ignore")
+            # Without the creation flags every start flashes a console window on Windows
+            out = subprocess.check_output(
+                [ffmpeg, "-hide_banner", "-encoders"], stderr=subprocess.DEVNULL,
+                creationflags=PlatformManager.get_creation_flags()
+            ).decode(errors="ignore")
             for line in out.splitlines():
-                if "videotoolbox" in line:
-                    parts = line.split()
-                    if len(parts) >= 2 and parts[1] not in encoders:
-                        encoders.append(parts[1])
-                elif any(h in line for h in ["nvenc", "qsv", "amf"]):
+                if any(h in line for h in ("videotoolbox", "nvenc", "qsv", "amf")):
                     parts = line.split()
                     if len(parts) >= 2 and parts[1] not in encoders:
                         encoders.append(parts[1])
@@ -1122,7 +1142,7 @@ class SystemTelemetry:
             f"  • Storage Status   : {disk}",
             "[TOOLCHAIN & RUNTIME]",
             f"  • Python Runtime   : {sys.version.split()[0]} ({sys.executable})",
-            f"  • OpenCV Engine    : {getattr(cv2, '__version__', 'N/A')} (OpenCL: {'Active' if hasattr(cv2, 'ocl') and hasattr(cv2.ocl, 'haveOpenCL') and cv2.ocl.haveOpenCL() else 'Off'})",
+            f"  • OpenCV Engine    : {getattr(cv2, '__version__', 'N/A')} (OpenCL: {'Active' if hasattr(cv2, 'ocl') and cv2.ocl.useOpenCL() else 'Off'})",
             f"  • FFmpeg Binary    : {PlatformManager.get_ffmpeg_safe_path('ffmpeg')}",
             f"  • Worker Allocation: {ThreadOptimizer.get_hardware_summary()}",
         ]
@@ -1338,6 +1358,9 @@ TRANSLATIONS = {
         "gallery_desc": "Pre-scan video to discover unique character faces. Click any card to select as target reference face!",
         "scan_chars": "Scan Video for Characters",
         "btn_cancel_gallery": "Cancel Scan",
+        "btn_cancel": "Cancel",
+        "status_cancelling": "Cancelling...",
+        "status_cancelled": "Cancelled",
         "how_to_use": "How to Use",
         "changelog": "Changelog",
         "settings_btn": "Settings",
@@ -1509,6 +1532,9 @@ TRANSLATIONS = {
         "gallery_desc": "Przeskanuj plik wideo, aby automatycznie wykryć unikalne twarze postaci. Kliknij dowolną kartę, aby wybrać cel!",
         "scan_chars": "Skanuj Wideo w Poszukiwaniu Postaci",
         "btn_cancel_gallery": "Anuluj Skanowanie",
+        "btn_cancel": "Anuluj",
+        "status_cancelling": "Anulowanie...",
+        "status_cancelled": "Anulowano",
         "how_to_use": "Instrukcja Obsługi",
         "changelog": "Historia Zmian",
         "settings_btn": "Ustawienia",
@@ -1865,6 +1891,19 @@ def get_changelog_text(lang_name: str = "English") -> str:
     if lang_name in ("Polski", "Polish"):
         return (
             f"=== Historia Wersji i Zmiany Projektu Focus ({APP_VERSION}) ===\n\n"
+            "• v2.4.4 (Wydanie naprawcze: awarie, anulowanie, synchronizacja i dokładność eksportu):\n"
+            "  - Aplikacja macOS: otwarcie changelogu lub podglądu klipu nie zamyka już programu, a klipy MKV mają podgląd.\n"
+            "  - Anulowanie od razu zatrzymuje FFmpeg i usuwa pliki tymczasowe. Okno Qt ma własny przycisk anulowania, a zadanie anulowane podczas uruchamiania nie działa już dalej w tle.\n"
+            "  - Zapis wyniku na plik źródłowy jest blokowany. Wcześniej nadpisywał źródło.\n"
+            "  - Obraz i dźwięk złączonych klipów pozostają zsynchronizowane w całym scenepacku, bez przerw na łączeniach. Można mieszać źródła o różnych rozmiarach i klatkażu oraz bez dźwięku.\n"
+            "  - Dociąganie do cięć znów działa: cięcia kamery nie były w ogóle wykrywane. Nagrania ze zmiennym klatkażem są cięte we właściwych miejscach.\n"
+            "  - Wykrywanie openingu i endingu poprawnie czyta nazwy rozdziałów i nie usuwa pierwszych 90 sekund krótkiego filmu, gdy openingu nie znaleziono.\n"
+            "  - Pliki EDL, Premiere XML, znaczników i rozdziałów mają dokładne klatki, osobny reel dla każdego źródła i powiązany dźwięk stereo.\n"
+            "  - Galeria postaci: portrety działają jako wzorzec w trybie live action, a aplikacja macOS potrafi skanować galerię.\n"
+            "  - Źródła HDR są poprawnie przeliczane na SDR, a czarne pasy usuwane tylko wtedy, gdy są po obu stronach.\n"
+            "  - Okno Qt: działają osobne scenepacki dla odcinków, presety TikTok i YouTube, przecinek dziesiętny i miniatury wczytanych skanów. Z listy języków usunięto rosyjski i ukraiński, bo nie miały tłumaczeń.\n"
+            "  - Aplikacja macOS: dodano przełączniki normalizacji głośności, usuwania przeplotu i czarnych pasów. Ustawienia są zapamiętywane, a zamknięcie okna kończy program i pyta o zgodę, gdy trwa praca.\n"
+            "  - Agent zdalny wymaga tokenu w nagłówku X-Focus-Token. Token jest wyświetlany przy starcie agenta.\n\n"
             "• v2.4.3 (Pakiet Osi Czasu NLE, Normalizacja Głośności EBU R128 i Dociąganie do Cięć Kamery):\n"
             "  - [UNIWERSALNY PAKIET NLE] Dodano automatyczny eksport osi czasu w 4 profesjonalnych standardach: Apple FCPXML (.xml dla Premiere Pro i DaVinci Resolve), CMX 3600 EDL (.edl dla Avid i Sony Vegas), Znaczniki Osi Czasu CSV (_markers.csv dla importu markerów w DaVinci i Premiere) oraz Znaczniki Rozdziałów (_chapters.txt dla YouTube i Vimeo).\n"
             "  - [NORMALIZACJA DŹWIĘKU EBU R128] Wdrożono profesjonalną normalizację głośności zgodną ze standardem ITU-R BS.1770-4 / EBU R128 (-16 LUFS integrated, -1.5 dB True Peak), eliminującą gwałtowne skoki poziomu dźwięku między ujęciami.\n"
@@ -2174,6 +2213,19 @@ def get_changelog_text(lang_name: str = "English") -> str:
     else:
         return (
             f"=== Focus Project Changelog & Version History ({APP_VERSION}) ===\n\n"
+            "• v2.4.4 (Reliability release: crashes, cancelling, sync and export accuracy):\n"
+            "  - Native macOS app: opening the changelog or a clip preview no longer closes the app, and MKV clips can be previewed.\n"
+            "  - Cancel now stops FFmpeg at once and removes temporary files. The Qt window has its own Cancel button, and a job cancelled while it is still starting no longer runs in the background.\n"
+            "  - Exporting onto the source video is refused. Before, it overwrote the source.\n"
+            "  - Joined clips keep picture and sound in sync over the whole scenepack, with no gaps at the joins. Sources with different sizes, frame rates or no sound can be mixed.\n"
+            "  - Snap to cuts works again: camera cuts were not detected at all. Recordings with a variable frame rate are cut at the right times.\n"
+            "  - Opening and ending detection reads chapter names properly and no longer removes the first 90 seconds when no opening is found in a short video.\n"
+            "  - EDL, Premiere XML, marker and chapter files use exact frames, one reel per source and linked stereo sound.\n"
+            "  - Character gallery: portraits work as a reference in live action mode, and the native app can scan the gallery.\n"
+            "  - HDR sources are tone mapped to SDR, and black bars are removed only when they are on both sides.\n"
+            "  - Qt window: separate scenepacks per episode, TikTok and YouTube presets, decimal commas and thumbnails of loaded scans work. Russian and Ukrainian were removed from the language list because they had no translations.\n"
+            "  - Native macOS app: added loudness normalization, deinterlacing and black bar switches. Settings are remembered, and closing the window quits the app after asking if a job is running.\n"
+            "  - The remote agent requires an access token in the X-Focus-Token header. It is printed when the agent starts.\n\n"
             "• v2.4.3 (Universal NLE Timeline Suite, EBU R128 Loudness Normalization & Camera Cut Snapping):\n"
             "  - [UNIVERSAL NLE SUITE] Automated timeline export across 4 industry standards: Apple FCPXML (.xml for Premiere Pro & DaVinci Resolve), CMX 3600 EDL (.edl for Avid & Vegas), CSV Timeline Markers (_markers.csv for instant marker import in Resolve & Premiere), and YouTube/Vimeo Chapters (_chapters.txt).\n"
             "  - [EBU R128 AUDIO NORMALIZATION] Integrated broadcast-compliant loudness normalization (ITU-R BS.1770-4 / EBU R128 targeting -16 LUFS integrated, -1.5 dB True Peak) to balance dialogue volume across disparate scenes.\n"
@@ -2612,13 +2664,7 @@ class ScenePackGenerator:
         self._scene_cuts_cache = {}
         self._silences_cache = {}
 
-        # Determine the directory where the script is located
-        if PlatformManager.is_windows():
-            self.app_dir = Path(os.environ.get('APPDATA', os.path.expanduser('~'))) / "Focus"
-        elif PlatformManager.is_macos():
-            self.app_dir = Path(os.path.expanduser('~/Library/Application Support/Focus'))
-        else:
-            self.app_dir = Path(os.path.expanduser('~/.local/share/Focus'))
+        self.app_dir = get_app_support_dir()
         self.app_dir.mkdir(parents=True, exist_ok=True)
 
         # Locate anime cascade: prioritize PyInstaller bundle, project models/ directory, or app_dir
@@ -2666,13 +2712,19 @@ class ScenePackGenerator:
             self.ffprobe_path = Path(shutil.which("ffprobe"))
             
         self._active_subprocesses: set[subprocess.Popen] = set()
-        self._subproc_lock = threading.Lock()
-        self._cached_best_vcodec: Optional[Tuple[str, List[str]]] = None
+        # Re-entrant: the CLI's signal handler may call cancel() while this same thread holds the lock
+        self._subproc_lock = threading.RLock()
+        self._source_cache: Dict[str, dict] = {}
+        self._hdr_support: Optional[str] = None
         self._letterbox_crop_cache: Dict[str, str] = {}
 
     def cancel(self):
         self.is_cancelled = True
         self.terminate_all_subprocesses()
+
+    def _check_cancelled(self):
+        if self.is_cancelled:
+            raise OperationCancelled("Cancelled by the user.")
 
     def register_subprocess(self, proc: subprocess.Popen):
         with self._subproc_lock:
@@ -2689,47 +2741,101 @@ class ScenePackGenerator:
         for proc in procs:
             if PlatformManager.is_windows():
                 try:
-                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True,
+                                   creationflags=PlatformManager.get_creation_flags())
                 except Exception:
                     pass
             try:
                 proc.terminate()
+            except Exception:
+                pass
+        for proc in procs:
+            try:
                 proc.wait(timeout=1)
             except Exception:
                 try:
                     proc.kill()
                 except Exception:
                     pass
-        gc.collect()
 
     def run_subprocess(self, cmd, **kwargs):
+        """
+        Runs a tracked child process, so cancel() can stop it. Refuses to start anything once cancelled.
+        `on_stdout_line` receives each output line while the process is still running.
+        """
+        self._check_cancelled()
+        on_stdout_line = kwargs.pop("on_stdout_line", None)
         if "creationflags" not in kwargs and PlatformManager.is_windows():
             kwargs["creationflags"] = PlatformManager.get_creation_flags()
-        if kwargs.pop("capture_output", False):
+        if kwargs.pop("capture_output", False) or on_stdout_line:
             kwargs["stdout"] = subprocess.PIPE
             kwargs["stderr"] = subprocess.PIPE
+        # FFmpeg would otherwise read keystrokes meant for the terminal
+        kwargs.setdefault("stdin", subprocess.DEVNULL)
+        is_text = bool(kwargs.pop("text", False) or on_stdout_line)
+        if is_text:
+            # Media tags come in any encoding; one bad byte must not abort a render
+            kwargs.setdefault("encoding", "utf-8")
+            kwargs.setdefault("errors", "replace")
         timeout = kwargs.pop("timeout", None)
         try:
             proc = subprocess.Popen(cmd, **kwargs)
         except OSError as e:
-            if hasattr(self, 'log_queue') and self.log_queue:
+            if self.log_queue:
                 self.log_queue.put(("log", f"Failed to start subprocess: {e}"))
-            is_text = kwargs.get('text', False)
-            empty_out = "" if is_text else b""
-            err_msg = str(e) if is_text else str(e).encode('utf-8')
-            return subprocess.CompletedProcess(cmd, 1, empty_out, err_msg)
+            return subprocess.CompletedProcess(cmd, 1, "" if is_text else b"", str(e) if is_text else str(e).encode("utf-8"))
 
         self.register_subprocess(proc)
         try:
+            if self.is_cancelled:
+                proc.terminate()
+            if on_stdout_line:
+                stderr_parts: List[str] = []
+                reader = threading.Thread(target=lambda: stderr_parts.append(proc.stderr.read()), daemon=True)
+                reader.start()
+                for line in proc.stdout:
+                    on_stdout_line(line)
+                retcode = proc.wait()
+                reader.join()
+                return subprocess.CompletedProcess(cmd, retcode, "", "".join(stderr_parts))
             stdout, stderr = proc.communicate(timeout=timeout)
-            retcode = proc.poll()
-            return subprocess.CompletedProcess(cmd, retcode, stdout, stderr)
+            return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
         except subprocess.TimeoutExpired as e:
             proc.kill()
             stdout, stderr = proc.communicate()
             raise subprocess.TimeoutExpired(cmd, timeout, output=stdout, stderr=stderr) from e
         finally:
             self.unregister_subprocess(proc)
+
+    @staticmethod
+    def _download_file(url: str, destination: Path) -> None:
+        """Downloads over verified HTTPS into a partial file and moves it into place only when complete."""
+        try:
+            import certifi
+            context = ssl.create_default_context(cafile=certifi.where())
+        except ImportError:
+            context = ssl.create_default_context()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        partial = destination.with_name(destination.name + ".part")
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "Focus"})
+            with urllib.request.urlopen(request, context=context, timeout=60) as response, open(partial, "wb") as out_file:
+                shutil.copyfileobj(response, out_file)
+            os.replace(partial, destination)
+        finally:
+            partial.unlink(missing_ok=True)
+
+    @staticmethod
+    def _install_binary(stream: Any, target: Path) -> None:
+        """Unpacks an executable next to its final place and swaps it in, so a broken download is never left installed."""
+        partial = target.with_name(target.name + ".part")
+        try:
+            with open(partial, "wb") as out_file:
+                shutil.copyfileobj(stream, out_file)
+            os.chmod(partial, 0o755)
+            os.replace(partial, target)
+        finally:
+            partial.unlink(missing_ok=True)
 
     def _check_and_download_ffmpeg(self):
         if self.ffmpeg_path.exists() and self.ffprobe_path.exists():
@@ -2744,124 +2850,55 @@ class ScenePackGenerator:
             self.log_queue.put(("log", "Warning: Auto-download for FFmpeg is currently only supported on macOS and Windows. Please install FFmpeg manually."))
             return
 
-        if PlatformManager.is_windows():
-            if not self.ffmpeg_path.exists() or not self.ffprobe_path.exists():
-                if self.log_queue:
-                    self.log_queue.put(("log", "Downloading FFmpeg for Windows (this may take a minute)..."))
-                url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
-                zip_path = self.bin_dir / "ffmpeg_win.zip"
-                try:
-                    urllib.request.urlretrieve(url, zip_path)
-                    with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                        for file_info in zip_ref.infolist():
-                            if file_info.filename.endswith('ffmpeg.exe'):
-                                extracted_path = zip_ref.extract(file_info, self.bin_dir)
-                                shutil.move(extracted_path, self.ffmpeg_path)
-                            elif file_info.filename.endswith('ffprobe.exe'):
-                                extracted_path = zip_ref.extract(file_info, self.bin_dir)
-                                shutil.move(extracted_path, self.ffprobe_path)
-                    
-                    # Clean up the extracted folder structure if needed
-                    for p in self.bin_dir.iterdir():
-                        if p.is_dir() and "ffmpeg" in p.name.lower():
-                            shutil.rmtree(p, ignore_errors=True)
-                            
-                    if self.log_queue:
-                        self.log_queue.put(("log", "FFmpeg downloaded successfully."))
-                except Exception as e:
-                    if self.log_queue:
-                        self.log_queue.put(("log", f"Failed to download FFmpeg: {e}"))
-                finally:
-                    if zip_path.exists():
-                        zip_path.unlink()
-            return
-
-        if not self.ffmpeg_path.exists():
-            self.log_queue.put(("log", "Downloading static FFmpeg binary (this may take a minute)..."))
-            if platform.machine() in ["arm64", "aarch64"]:
-                url = "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-arm64.gz"
-                gz_path = self.bin_dir / "ffmpeg.gz"
-                urllib.request.urlretrieve(url, gz_path)
-                with gzip.open(gz_path, 'rb') as f_in:
-                    with open(self.ffmpeg_path, 'wb') as f_out:
-                        shutil.copyfileobj(f_in, f_out)
-                gz_path.unlink()
+        self.log_queue.put(("log", "Downloading FFmpeg (this may take a minute)..."))
+        targets = {"ffmpeg": self.ffmpeg_path, "ffprobe": self.ffprobe_path}
+        archive_path = self.bin_dir / "ffmpeg_download"
+        try:
+            if PlatformManager.is_windows():
+                self._download_file("https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip", archive_path)
+                with zipfile.ZipFile(archive_path) as archive:
+                    for member in archive.infolist():
+                        name = Path(member.filename).name
+                        if name in ("ffmpeg.exe", "ffprobe.exe"):
+                            with archive.open(member) as stream:
+                                self._install_binary(stream, targets[name[:-4]])
             else:
-                url = "https://evermeet.cx/ffmpeg/getrelease/zip"
-                zip_path = self.bin_dir / "ffmpeg.zip"
-                urllib.request.urlretrieve(url, zip_path)
-                with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                    zip_ref.extractall(self.bin_dir)
-                zip_path.unlink()
-            os.chmod(self.ffmpeg_path, 0o755)
-            if PlatformManager.is_macos():
-                try:
-                    subprocess.run(["xattr", "-d", "com.apple.quarantine", str(self.ffmpeg_path)], capture_output=True)
-                except Exception:
-                    pass
-
-        if not self.ffprobe_path.exists():
-            self.log_queue.put(("log", "Downloading static FFprobe binary..."))
-            if platform.machine() in ["arm64", "aarch64"]:
-                url = "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-darwin-arm64.gz"
-                gz_path = self.bin_dir / "ffprobe.gz"
-                urllib.request.urlretrieve(url, gz_path)
-                with gzip.open(gz_path, 'rb') as f_in:
-                    with open(self.ffprobe_path, 'wb') as f_out:
-                        shutil.copyfileobj(f_in, f_out)
-                gz_path.unlink()
-            else:
-                url = "https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip"
-                zip_path = self.bin_dir / "ffprobe.zip"
-                urllib.request.urlretrieve(url, zip_path)
-                with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                    zip_ref.extractall(self.bin_dir)
-                zip_path.unlink()
-            os.chmod(self.ffprobe_path, 0o755)
-            if PlatformManager.is_macos():
-                try:
-                    subprocess.run(["xattr", "-d", "com.apple.quarantine", str(self.ffprobe_path)], capture_output=True)
-                except Exception:
-                    pass
+                arm = platform.machine() in ("arm64", "aarch64")
+                for name, target in targets.items():
+                    if target.exists():
+                        continue
+                    if arm:
+                        self._download_file(f"https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/{name}-darwin-arm64.gz", archive_path)
+                        with gzip.open(archive_path, "rb") as stream:
+                            self._install_binary(stream, target)
+                    else:
+                        suffix = "" if name == "ffmpeg" else f"{name}/"
+                        self._download_file(f"https://evermeet.cx/ffmpeg/getrelease/{suffix}zip", archive_path)
+                        with zipfile.ZipFile(archive_path) as archive, archive.open(name) as stream:
+                            self._install_binary(stream, target)
+                    subprocess.run(["xattr", "-d", "com.apple.quarantine", str(target)], capture_output=True)
+        except Exception as e:
+            raise RuntimeError(f"FFmpeg is missing and could not be downloaded: {e}") from e
+        finally:
+            archive_path.unlink(missing_ok=True)
+        self.log_queue.put(("log", "FFmpeg downloaded successfully."))
 
     def _download_anime_cascade(self):
+        """Makes sure the anime face model exists. Every build bundles it; the download is a last resort."""
         with CASCADE_DOWNLOAD_LOCK:
             if self.anime_cascade_path.exists() and self.anime_cascade_path.stat().st_size >= 50000:
                 return
-
-            # Check if bundled or project models directory has it first
-            local_candidate = Path(__file__).resolve().parent / "models" / "lbpcascade_animeface.xml"
-            if local_candidate.exists() and local_candidate.stat().st_size >= 50000:
-                try:
-                    self.anime_cascade_path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(local_candidate, self.anime_cascade_path)
-                    return
-                except Exception:
-                    pass
-
-            if not self.anime_cascade_path.exists() or self.anime_cascade_path.stat().st_size < 50000:
-                self.log_queue.put(("log", "Downloading anime face cascade model..."))
-                url = "https://raw.githubusercontent.com/nagadomi/lbpcascade_animeface/master/lbpcascade_animeface.xml"
-                try:
-                    import ssl
-                    ctx = ssl.create_default_context()
-                    ctx.check_hostname = False
-                    ctx.verify_mode = ssl.CERT_NONE
-                    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-                    with urllib.request.urlopen(req, context=ctx) as response, open(self.anime_cascade_path, 'wb') as out_file:
-                        shutil.copyfileobj(response, out_file)
-
-                    if self.anime_cascade_path.stat().st_size < 50000:
-                        if self.anime_cascade_path.exists():
-                            self.anime_cascade_path.unlink()
-                        raise RuntimeError("Downloaded file size is under 50KB; download was likely blocked or corrupted.")
-
-                    self.log_queue.put(("log", "Successfully downloaded anime face cascade model."))
-                except Exception as e:
-                    if self.anime_cascade_path.exists():
-                        self.anime_cascade_path.unlink()
-                    self.log_queue.put(("log", f"Failed to download anime cascade model: {e}"))
-                    raise RuntimeError(f"Failed to download anime cascade model: {e}")
+            self.log_queue.put(("log", "Downloading anime face cascade model..."))
+            url = "https://raw.githubusercontent.com/nagadomi/lbpcascade_animeface/master/lbpcascade_animeface.xml"
+            try:
+                self._download_file(url, self.anime_cascade_path)
+                if self.anime_cascade_path.stat().st_size < 50000:
+                    self.anime_cascade_path.unlink()
+                    raise RuntimeError("the downloaded file is too small to be the model")
+            except Exception as e:
+                self.log_queue.put(("log", f"Failed to download anime cascade model: {e}"))
+                raise RuntimeError(f"Failed to download anime cascade model: {e}") from e
+            self.log_queue.put(("log", "Successfully downloaded anime face cascade model."))
 
     def _get_hwaccel_args(self) -> List[str]:
         """Returns optimal input hardware acceleration decoding flags for FFmpeg based on host platform."""
@@ -2870,6 +2907,73 @@ class ScenePackGenerator:
         elif PlatformManager.is_macos():
             return ["-hwaccel", "videotoolbox"]
         return []
+
+    def _probe_source(self, video_path: Union[str, Path]) -> dict:
+        """
+        Cached facts about a source: displayed picture size, pixel aspect ratio and its audio tracks.
+        'known' is False when ffprobe could not read the file.
+        """
+        key = str(video_path)
+        if key in self._source_cache:
+            return self._source_cache[key]
+        info = {"known": False, "width": 0, "height": 0, "sar": 1.0, "audio": []}
+        cmd = [
+            str(self.ffprobe_path), '-v', 'error', '-show_streams', '-of', 'json', key
+        ]
+        try:
+            res = self.run_subprocess(cmd, capture_output=True, text=True)
+            for stream in json.loads(res.stdout or "{}").get("streams", []):
+                tags = stream.get("tags") or {}
+                if stream.get("codec_type") == "audio":
+                    info["audio"].append({k: str(tags[k]) for k in ("language", "title") if tags.get(k)})
+                elif stream.get("codec_type") == "video" and not info["known"] and not (stream.get("disposition") or {}).get("attached_pic"):
+                    width, height = int(stream.get("width") or 0), int(stream.get("height") or 0)
+                    num, _, den = str(stream.get("sample_aspect_ratio") or "1:1").partition(":")
+                    sar = float(num) / float(den) if den and float(den) > 0 and float(num) > 0 else 1.0
+                    rotation = next((d["rotation"] for d in stream.get("side_data_list") or [] if "rotation" in d), tags.get("rotate", 0))
+                    if int(float(rotation)) % 180 != 0:
+                        width, height, sar = height, width, 1.0 / sar
+                    if width > 0 and height > 0:
+                        info.update(known=True, width=width, height=height, sar=sar)
+        except OperationCancelled:
+            raise
+        except Exception as e:
+            logging.warning(f"Could not read stream layout of '{Path(video_path).name}': {e}")
+        self._source_cache[key] = info
+        return info
+
+    def _valid_audio_track(self, video_path: Union[str, Path], audio_track_index: Any) -> int:
+        """Audio track to analyse: the selected one, or the first if this file has fewer tracks ('all' means the first)."""
+        try:
+            index = max(0, int(audio_track_index))
+        except (TypeError, ValueError):
+            return 0
+        info = self._probe_source(video_path)
+        return 0 if info["known"] and index >= len(info["audio"]) else index
+
+    @staticmethod
+    def _locate_real_faces(small_frame: np.ndarray, rgb_frame: np.ndarray, thread_local_data: Any) -> List[Tuple[int, int, int, int]]:
+        """Frontal faces from the HOG detector, or profiles from either side when it finds none."""
+        face_locations = list(safe_face_locations(rgb_frame, model="hog"))
+        if face_locations:
+            return face_locations
+
+        if not hasattr(thread_local_data, 'profile_cascade'):
+            thread_local_data.profile_cascade = None
+            if hasattr(cv2, 'data') and hasattr(cv2.data, 'haarcascades'):
+                thread_local_data.profile_cascade = get_cascade_classifier(os.path.join(cv2.data.haarcascades, 'haarcascade_profileface.xml'))
+        cascade = thread_local_data.profile_cascade
+        if cascade is None:
+            return []
+
+        gray = cv2.cvtColor(small_frame, cv2.COLOR_BGR2GRAY)
+        width = gray.shape[1]
+        for mirrored in (False, True):
+            image = cv2.flip(gray, 1) if mirrored else gray
+            for (x, y, w_box, h_box) in cascade.detectMultiScale(image, scaleFactor=1.1, minNeighbors=4, minSize=(30, 30)):
+                left = width - (x + w_box) if mirrored else x
+                face_locations.append((int(y), int(left + w_box), int(y + h_box), int(left)))
+        return face_locations
 
     def get_audio_tracks(self, video_path: Any) -> List[Tuple[int, str]]:
         """
@@ -3011,6 +3115,15 @@ class ScenePackGenerator:
             logging.warning(f"Could not probe chapters with ffprobe: {e}")
         return chapters
 
+    # "OP"/"ED" count as a whole title in any case, or as an upper-case word inside a longer one.
+    # Plain substring matching used to drop chapters such as "The Operation" or "Edward".
+    _INTRO_TITLE = re.compile(
+        r"(?i:^\s*(?:nc)?op\s*\d*\s*$|\b(?:opening|intro|theme|title\s+(?:song|sequence)|czołówka|początek)\b|^\s*head\s*$)|\b(?:NC)?OP ?\d*\b")
+    _OUTRO_TITLE = re.compile(
+        r"(?i:^\s*(?:nc)?ed\s*\d*\s*$|\b(?:ending|outro|credits|preview|tyłówka|napisy)\b|^\s*tail\s*$)|\b(?:NC)?ED ?\d*\b")
+    _MAX_THEME_SECONDS = 240.0   # a longer "Opening" chapter is part of the film, not a theme song
+    _MIN_EPISODE_SECONDS = 600.0  # shorter videos have no opening to guess at
+
     def detect_intro_outro_ranges(self, video_path: Any, skip_intro: bool = True, skip_outro: bool = False, intro_mode: str = "Auto Chapters", intro_duration: float = 90.0) -> List[Tuple[float, float, str]]:
         """
         Detects intro (OP) and outro (ED) intervals to exclude from scanning.
@@ -3023,43 +3136,55 @@ class ScenePackGenerator:
         parsed = parse_video_paths(video_path)
         target_path = parsed[0] if parsed else None
         duration = self._get_video_duration(target_path) if target_path else 0.0
-
-        intro_keywords = {'op', 'opening', 'intro', 'ncop', 'theme', 'title song', 'czołówka', 'początek', 'head'}
-        outro_keywords = {'ed', 'ending', 'nced', 'outro', 'credits', 'preview', 'tytułowa', 'napisy', 'tail'}
-
-        chapters = self.get_video_chapters(video_path) if target_path else []
-        found_chapter_intro = False
-        found_chapter_outro = False
+        length_known = 0 < duration < float("inf")
 
         mode_lower = str(intro_mode or "").lower()
-        use_chapters = "chapter" in mode_lower or "auto" in mode_lower or "rozdział" in mode_lower or mode_lower == ""
+        automatic = "chapter" in mode_lower or "auto" in mode_lower or "rozdział" in mode_lower or mode_lower == ""
+        found_intro = found_outro = False
 
-        if use_chapters and chapters:
+        chapters = self.get_video_chapters(video_path) if target_path and automatic else []
+        for chap in chapters:
+            title = str(chap.get("title") or "").strip()
+            start, end = float(chap.get("start", 0.0)), float(chap.get("end", 0.0))
+            if end <= start:
+                continue
+            is_intro = bool(self._INTRO_TITLE.search(title))
+            is_outro = not is_intro and bool(self._OUTRO_TITLE.search(title))
+            if end - start > self._MAX_THEME_SECONDS and "credits" not in title.lower():
+                continue
+            if is_intro and skip_intro:
+                excluded.append((start, end, f"Intro Chapter '{title}'"))
+                found_intro = True
+            elif is_outro and skip_outro:
+                excluded.append((start, end, f"Outro Chapter '{title}'"))
+                found_outro = True
+
+        # Many releases number their chapters ("Chapter 02"). Theme songs still give themselves away
+        # by lasting 90 seconds near the beginning or the end of the episode.
+        if length_known:
             for chap in chapters:
-                title = chap.get('title', '').strip().lower()
-                start = float(chap.get('start', 0.0))
-                end = float(chap.get('end', 0.0))
-                if end <= start:
+                start, end = float(chap.get("start", 0.0)), float(chap.get("end", 0.0))
+                if not 87.0 <= end - start <= 93.0:
                     continue
+                label = f"Chapter '{str(chap.get('title') or '').strip()}', {end - start:.0f}s"
+                if skip_intro and not found_intro and start < duration * 0.35:
+                    excluded.append((start, end, f"Intro ({label})"))
+                    found_intro = True
+                elif skip_outro and not found_outro and start > duration * 0.65:
+                    excluded.append((start, end, f"Outro ({label})"))
+                    found_outro = True
 
-                if skip_intro and any(kw in title for kw in intro_keywords):
-                    excluded.append((start, end, f"Intro Chapter '{chap.get('title')}'"))
-                    found_chapter_intro = True
-                elif skip_outro and any(kw in title for kw in outro_keywords):
-                    excluded.append((start, end, f"Outro Chapter '{chap.get('title')}'"))
-                    found_chapter_outro = True
+        # Without usable chapters fall back to a fixed window, but never guess on short clips
+        may_guess = not automatic or not length_known or duration >= self._MIN_EPISODE_SECONDS
+        if skip_intro and not found_intro and may_guess:
+            window = min(float(intro_duration), duration * 0.5) if length_known else float(intro_duration)
+            if window > 0:
+                excluded.append((0.0, window, f"Intro Window (First {int(window)}s)"))
 
-        # Fallback if no chapter intro was found or if fixed/custom mode is selected
-        if skip_intro and not found_chapter_intro:
-            eff_intro_dur = min(float(intro_duration), duration * 0.5) if duration > 0 else float(intro_duration)
-            if eff_intro_dur > 0:
-                excluded.append((0.0, eff_intro_dur, f"Intro Window (First {int(eff_intro_dur)}s)"))
+        if skip_outro and not found_outro and may_guess and length_known and duration > 120.0:
+            window = min(float(intro_duration), 120.0)
+            excluded.append((max(0.0, duration - window), duration, f"Outro Window (Last {int(window)}s)"))
 
-        if skip_outro and not found_chapter_outro and duration > 120.0:
-            eff_outro_dur = min(float(intro_duration), 120.0)
-            excluded.append((max(0.0, duration - eff_outro_dur), duration, f"Outro Window (Last {int(eff_outro_dur)}s)"))
-
-        # Sort and merge any overlapping excluded ranges
         excluded.sort(key=lambda x: x[0])
         return excluded
 
@@ -3277,6 +3402,41 @@ class ScenePackGenerator:
             return res
         return []
 
+    @staticmethod
+    def _load_upright_rgb(path: Path) -> np.ndarray:
+        """Loads a photo the way it is displayed. Phone photos store their rotation only as an EXIF tag."""
+        try:
+            with Image.open(path) as photo:
+                return np.array(ImageOps.exif_transpose(photo).convert("RGB"))
+        except Exception:
+            return face_recognition.load_image_file(str(path))
+
+    @staticmethod
+    def _encode_main_face(image: np.ndarray) -> Optional[np.ndarray]:
+        """Encodes the largest face in the picture; the detector lists faces in no useful order."""
+        locations = safe_face_locations(image)
+        if len(locations) > 1:
+            locations = [max(locations, key=lambda f: (f[2] - f[0]) * (f[1] - f[3]))]
+            encodings = safe_face_encodings(image, locations)
+        else:
+            encodings = safe_face_encodings(image)
+        return encodings[0] if len(encodings) > 0 else None
+
+    def _load_gallery_reference(self, path: Path) -> Optional[List[Any]]:
+        """Returns the features the character gallery stored beside a portrait, if they fit the current mode."""
+        sidecar = path.with_suffix(".npz")
+        if not sidecar.is_file():
+            return None
+        try:
+            with np.load(sidecar, allow_pickle=False) as data:
+                if self.mode == "Real Faces" and "encodings" in data:
+                    return list(data["encodings"])
+                if self.mode != "Real Faces" and "hair" in data:
+                    return list(zip(data["hair"], data["full"], data["dhash"]))
+        except Exception as e:
+            logging.warning(f"Could not read gallery data for '{path.name}': {e}")
+        return None
+
     def load_reference_face(self, ref_image_path: Any):
         if isinstance(ref_image_path, dict) or ref_image_path is None:
             return ref_image_path
@@ -3292,10 +3452,7 @@ class ScenePackGenerator:
 
         paths = parse_reference_image_paths(ref_image_path)
         if not paths:
-            if hasattr(ref_image_path, "is_file") and not ref_image_path.is_file():
-                raise FileNotFoundError(f"Reference image not found: {ref_image_path}")
             raise FileNotFoundError(f"Reference image not found: {ref_image_path}")
-
         for p in paths:
             if not p.is_file():
                 raise FileNotFoundError(f"Reference image not found: {p}")
@@ -3305,91 +3462,83 @@ class ScenePackGenerator:
                 raise RuntimeError("Real Faces mode requires 'face_recognition' library. Please install it or switch to Anime mode.")
             all_encodings: List[np.ndarray] = []
             for p in paths:
+                stored = self._load_gallery_reference(p)
+                if stored:
+                    all_encodings.extend(stored)
+                    continue
                 logging.info(f"Loading reference face from '{p.name}'...")
-                image = face_recognition.load_image_file(str(p))
-                encodings = safe_face_encodings(image)
-
-                if not encodings:
+                encoding = self._encode_main_face(self._load_upright_rgb(p))
+                if encoding is None:
                     if len(paths) == 1:
                         err_tmpl = get_translation(getattr(self, "current_lang", "English"), "err_no_human_face")
-                        if "{name}" in err_tmpl:
-                            err_msg = err_tmpl.format(name=p.name)
-                        else:
-                            err_msg = err_tmpl
-                        raise ValueError(err_msg)
-                    else:
-                        logging.warning(f"No human face found in reference image '{p.name}'. Skipping.")
-                        continue
-
-                all_encodings.append(encodings[0])
+                        raise ValueError(err_tmpl.format(name=p.name) if "{name}" in err_tmpl else err_tmpl)
+                    logging.warning(f"No human face found in reference image '{p.name}'. Skipping.")
+                    continue
+                all_encodings.append(encoding)
 
             if not all_encodings:
                 raise ValueError("No human faces could be detected in any of the provided reference images.")
+            return all_encodings if len(all_encodings) > 1 or len(paths) > 1 else all_encodings[0]
 
-            return all_encodings if len(paths) > 1 else all_encodings[0]
-        else:
-            all_features: List[Any] = []
-            self._download_anime_cascade()
-            anime_cascade = get_cascade_classifier(str(self.anime_cascade_path))
+        all_features: List[Any] = []
+        self._download_anime_cascade()
+        anime_cascade = get_cascade_classifier(str(self.anime_cascade_path))
 
-            for p in paths:
-                logging.info(f"Loading reference anime face from '{p.name}'...")
-                image_bgr = cv2.imread(str(p))
-                if image_bgr is None:
-                    try:
-                        with open(str(p), "rb") as f_img:
-                            img_arr = np.frombuffer(f_img.read(), dtype=np.uint8)
-                            image_bgr = cv2.imdecode(img_arr, cv2.IMREAD_COLOR)
-                    except Exception:
-                        pass
-                if image_bgr is None:
-                    if len(paths) == 1:
-                        raise ValueError(f"Could not load reference image: {p}")
-                    else:
-                        logging.warning(f"Could not load reference image: {p}. Skipping.")
-                        continue
+        for p in paths:
+            stored = self._load_gallery_reference(p)
+            if stored:
+                all_features.extend(stored)
+                continue
+            logging.info(f"Loading reference anime face from '{p.name}'...")
+            image_bgr = cv2.imread(str(p))
+            if image_bgr is None:
+                # imread cannot open non-ASCII paths on Windows
+                try:
+                    image_bgr = cv2.imdecode(np.fromfile(str(p), dtype=np.uint8), cv2.IMREAD_COLOR)
+                except Exception:
+                    pass
+            if image_bgr is None:
+                if len(paths) == 1:
+                    raise ValueError(f"Could not load reference image: {p}")
+                logging.warning(f"Could not load reference image: {p}. Skipping.")
+                continue
 
-                gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-                faces = []
-                if anime_cascade is not None and hasattr(anime_cascade, 'empty') and not anime_cascade.empty():
-                    faces = anime_cascade.detectMultiScale(gray, scaleFactor=1.05, minNeighbors=3, minSize=(30, 30))
-                    if len(faces) == 0:
-                        faces = anime_cascade.detectMultiScale(gray, scaleFactor=1.03, minNeighbors=1, minSize=(20, 20))
-
+            gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+            faces = []
+            if anime_cascade is not None and hasattr(anime_cascade, 'empty') and not anime_cascade.empty():
+                faces = anime_cascade.detectMultiScale(gray, scaleFactor=1.05, minNeighbors=3, minSize=(30, 30))
                 if len(faces) == 0:
-                    aux_cascade = None
-                    if hasattr(cv2, 'data') and hasattr(cv2.data, 'haarcascades'):
-                        p_path = os.path.join(cv2.data.haarcascades, 'haarcascade_frontalface_default.xml')
-                        aux_cascade = get_cascade_classifier(p_path)
-                    if aux_cascade is not None and hasattr(aux_cascade, 'empty') and not aux_cascade.empty():
-                        aux_faces = aux_cascade.detectMultiScale(gray, scaleFactor=1.08, minNeighbors=3, minSize=(30, 30))
-                        if len(aux_faces) > 0:
-                            faces = aux_faces
+                    faces = anime_cascade.detectMultiScale(gray, scaleFactor=1.03, minNeighbors=1, minSize=(20, 20))
 
-                if len(faces) > 0:
-                    faces = sorted(faces, key=lambda f: f[2] * f[3], reverse=True)
-                    x, y, w, h = faces[0]
-                    crop_bgr = image_bgr[y:y+h, x:x+w]
+            if len(faces) == 0:
+                aux_cascade = None
+                if hasattr(cv2, 'data') and hasattr(cv2.data, 'haarcascades'):
+                    p_path = os.path.join(cv2.data.haarcascades, 'haarcascade_frontalface_default.xml')
+                    aux_cascade = get_cascade_classifier(p_path)
+                if aux_cascade is not None and hasattr(aux_cascade, 'empty') and not aux_cascade.empty():
+                    aux_faces = aux_cascade.detectMultiScale(gray, scaleFactor=1.08, minNeighbors=3, minSize=(30, 30))
+                    if len(aux_faces) > 0:
+                        faces = aux_faces
+
+            if len(faces) > 0:
+                x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
+                crop_bgr = image_bgr[y:y+h, x:x+w]
+            else:
+                h_img, w_img = image_bgr.shape[:2]
+                if w_img > 1.3 * h_img:
+                    crop_bgr = image_bgr[0:int(h_img * 0.7), int(w_img * 0.2):int(w_img * 0.8)]
+                elif h_img > 1.3 * w_img:
+                    crop_bgr = image_bgr[0:int(h_img * 0.5), :]
                 else:
-                    h_img, w_img = image_bgr.shape[:2]
-                    if w_img > 1.3 * h_img:
-                        x_s = int(w_img * 0.2)
-                        x_e = int(w_img * 0.8)
-                        y_e = int(h_img * 0.7)
-                        crop_bgr = image_bgr[0:y_e, x_s:x_e]
-                    elif h_img > 1.3 * w_img:
-                        crop_bgr = image_bgr[0:int(h_img * 0.5), :]
-                    else:
-                        crop_bgr = image_bgr
+                    crop_bgr = image_bgr
 
-                features = extract_anime_face_features(crop_bgr)
-                if features is not None:
-                    all_features.append(features)
+            features = extract_anime_face_features(crop_bgr)
+            if features is not None:
+                all_features.append(features)
 
-            if not all_features:
-                raise ValueError("Could not extract anime features from any of the provided reference images.")
-
-            return all_features if len(paths) > 1 else all_features[0]
+        if not all_features:
+            raise ValueError("Could not extract anime features from any of the provided reference images.")
+        return all_features if len(all_features) > 1 or len(paths) > 1 else all_features[0]
 
     def _get_video_duration(self, video_path: Path) -> float:
         cmd = [
@@ -3456,7 +3605,7 @@ class ScenePackGenerator:
 
     def _detect_letterbox_crop(self, video_path: Union[str, Path]) -> str:
         """
-        Samples video frames at 20%, 40%, 60%, and 80% to detect persistent cinematic black bars
+        Samples nine frames across the video to detect persistent cinematic black bars
         (letterboxing / pillarboxing) and returns an FFmpeg crop filter string ('crop=w:h:x:y').
         If no black bars are detected (bars < 24px), returns empty string "".
         """
@@ -3484,7 +3633,7 @@ class ScenePackGenerator:
                 self._letterbox_crop_cache[v_key] = ""
                 return ""
 
-            sample_fractions = [0.20, 0.40, 0.60, 0.80]
+            sample_fractions = [i / 10 for i in range(1, 10)]
             top_bars = []
             bottom_bars = []
             left_bars = []
@@ -3544,10 +3693,9 @@ class ScenePackGenerator:
             min_left = min(left_bars)
             min_right = min(right_bars)
 
-            crop_top = min_top if min_top >= 24 else 0
-            crop_bottom = min_bottom if min_bottom >= 24 else 0
-            crop_left = min_left if min_left >= 24 else 0
-            crop_right = min_right if min_right >= 24 else 0
+            # Real bars come in pairs; a dark sky or a shadow on one side alone is picture
+            crop_top, crop_bottom = (min_top, min_bottom) if min(min_top, min_bottom) >= 24 else (0, 0)
+            crop_left, crop_right = (min_left, min_right) if min(min_left, min_right) >= 24 else (0, 0)
 
             # Guard against over-cropping (max 40% of dimensions)
             if (crop_top + crop_bottom) > height * 0.40:
@@ -3684,9 +3832,11 @@ class ScenePackGenerator:
             return [(s, e) for s, e, _ in result]
         return result
 
-    def _detect_silences(self, video_path: Path, buffer_ms: int = 300, **kwargs) -> List[Tuple[float, float]]:
+    def _detect_silences(self, video_path: Path, buffer_ms: int = 300, audio_track_index: int = 0, **kwargs) -> List[Tuple[float, float]]:
+        """Finds pauses in the chosen audio track. A dub has different pauses than the original."""
         if 'vad_buffer' in kwargs:
             buffer_ms = kwargs['vad_buffer']
+        track = self._valid_audio_track(video_path, audio_track_index)
         try:
             resolved_p = str(video_path.resolve())
             mtime = os.path.getmtime(resolved_p)
@@ -3694,77 +3844,63 @@ class ScenePackGenerator:
             resolved_p = str(video_path)
             mtime = 0.0
 
-        cache_key = (resolved_p, int(buffer_ms), mtime)
-        if not hasattr(self, '_silences_cache'):
-            self._silences_cache = {}
+        cache_key = (resolved_p, int(buffer_ms), track, mtime)
         if cache_key in self._silences_cache:
             logging.info(f"[{video_path.name}] Loaded {len(self._silences_cache[cache_key])} cached silence interval(s).")
             return self._silences_cache[cache_key]
 
-        silences = []
+        silences: List[Tuple[float, float]] = []
         try:
-            d_sec = buffer_ms / 1000.0
             cmd = [
                 str(self.ffmpeg_path),
-                '-hide_banner', '-loglevel', 'info',
+                '-hide_banner', '-nostats', '-loglevel', 'info',
                 '-i', str(video_path),
-                '-vn', '-sn', '-dn',
-                '-af', f'silencedetect=noise=-30dB:d={d_sec}',
+                '-map', f'0:a:{track}',
+                '-af', f'silencedetect=noise=-30dB:d={max(0.05, buffer_ms / 1000.0)}',
                 '-f', 'null', '-'
             ]
-            result = self.run_subprocess(cmd, capture_output=True, text=True)
-            output = result.stderr or ""
-            starts = re.findall(r'silence_start:\s*([\d\.]+)', output)
-            ends = re.findall(r'silence_end:\s*([\d\.]+)', output)
-
-            for s, e in zip(starts, ends):
-                silences.append((float(s), float(e)))
+            output = self.run_subprocess(cmd, capture_output=True, text=True).stderr or ""
+            # The first silence may start just below zero; losing it would pair every later start with the wrong end
+            open_since: Optional[float] = None
+            for kind, value in re.findall(r'silence_(start|end):\s*(-?\d+(?:\.\d+)?(?:e[-+]?\d+)?)', output):
+                if kind == "start":
+                    open_since = max(0.0, float(value))
+                elif open_since is not None:
+                    silences.append((open_since, float(value)))
+                    open_since = None
+            if open_since is not None:
+                silences.append((open_since, float("inf")))
             self._silences_cache[cache_key] = silences
+        except OperationCancelled:
+            raise
         except Exception as e:
             logging.error(f"VAD Silence Detection failed: {e}")
 
         return silences
 
-    def _extract_audio_embedding(self, video_path: Path, start_time: float, end_time: float) -> Optional[np.ndarray]:
+    def _extract_audio_embedding(self, video_path: Path, start_time: float, end_time: float, audio_track_index: int = 0) -> Optional[np.ndarray]:
+        dur = end_time - start_time
+        if dur <= 0:
+            return None
+        cmd = [
+            str(self.ffmpeg_path), "-v", "error",
+            "-ss", str(start_time), "-t", str(dur), "-i", str(video_path),
+            "-map", f"0:a:{self._valid_audio_track(video_path, audio_track_index)}",
+            "-ar", "16000", "-ac", "1", "-f", "s16le", "-"
+        ]
         try:
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as temp_wav:
-                temp_wav_path = temp_wav.name
-
-            dur = end_time - start_time
-            if dur <= 0: return None
-
-            cmd = [
-                str(self.ffmpeg_path),
-                "-y", "-ss", str(start_time), "-t", str(dur),
-                "-i", str(video_path),
-                "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1",
-                temp_wav_path
-            ]
-            self.run_subprocess(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-            if not os.path.exists(temp_wav_path):
-                return None
-
-            with wave.open(temp_wav_path, "rb") as wf:
-                rate = wf.getframerate()
-                sig = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
-
+            sig = np.frombuffer(self.run_subprocess(cmd, capture_output=True).stdout or b"", dtype=np.int16)
             if len(sig) == 0:
                 return None
-
-            mfcc_feat = self._compute_numpy_mfcc(sig, rate)
+            mfcc_feat = self._compute_numpy_mfcc(sig, 16000)
             if mfcc_feat is None or len(mfcc_feat) == 0:
                 return None
             return np.mean(mfcc_feat, axis=0)
+        except OperationCancelled:
+            raise
         except Exception as e:
             logging.error(f"Failed to extract audio embedding: {e}")
             return None
-        finally:
-            if 'temp_wav_path' in locals() and os.path.exists(temp_wav_path):
-                try:
-                    os.remove(temp_wav_path)
-                except OSError:
-                    pass
 
     @staticmethod
     def _compute_numpy_mfcc(sig: np.ndarray, rate: int = 16000, num_cep: int = 13, nfft: int = 512) -> Optional[np.ndarray]:
@@ -3812,7 +3948,7 @@ class ScenePackGenerator:
         except Exception:
             return None
 
-    def _build_target_voice_print(self, video_path: Path, intervals: List[Any]) -> Optional[np.ndarray]:
+    def _build_target_voice_print(self, video_path: Path, intervals: List[Any], audio_track_index: int = 0) -> Optional[np.ndarray]:
         sorted_intervals = sorted(intervals, key=lambda x: (x[1] - x[0]) if len(x) >= 2 else 0, reverse=True)
         embeddings = []
         for item in sorted_intervals[:3]:
@@ -3824,7 +3960,7 @@ class ScenePackGenerator:
                 continue
             test_s = s + (dur / 2) - min(1.0, dur / 2)
             test_e = test_s + min(2.0, dur)
-            emb = self._extract_audio_embedding(video_path, test_s, test_e)
+            emb = self._extract_audio_embedding(video_path, test_s, test_e, audio_track_index)
             if emb is not None:
                 embeddings.append(emb)
 
@@ -3886,133 +4022,69 @@ class ScenePackGenerator:
         if not cap.isOpened():
             raise IOError(f"Could not open video file: {video_path}")
 
+        timestamps: List[Tuple[float, float]] = []
+        total_scanned = 0
+        start_time = time.time()
         try:
             fps = cap.get(cv2.CAP_PROP_FPS)
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            if fps <= 0 or total_frames <= 0:
-                logging.warning("Could not determine FPS or total frames accurately.")
-                if fps <= 0: fps = 24.0
-                if total_frames <= 0: total_frames = 1000
+            if not fps or fps <= 0:
+                logging.warning("Could not determine FPS accurately. Assuming 24.")
+                fps = 24.0
+            # Files without a length in their header are simply read to the end
+            duration = self._get_video_duration(video_path)
+            length_known = 0 < duration < float('inf')
 
-            timestamps = []
-
-            # Detect intro/outro ranges to exclude
             excluded_ranges = self.detect_intro_outro_ranges(
                 video_path, skip_intro=skip_intro, skip_outro=skip_outro,
                 intro_mode=intro_mode, intro_duration=intro_duration
             )
-            if excluded_ranges:
-                for ex_s, ex_e, ex_lbl in excluded_ranges:
-                    msg = f"[{video_path.name}] Skipping {ex_lbl} [{ex_s:.1f}s -> {ex_e:.1f}s]"
-                    logging.info(msg)
-                    if hasattr(self, "log_queue") and self.log_queue:
-                        self.log_queue.put(("log", msg))
-
-            cascade = None
-            profile_cascade = None
-            if self.mode == "Anime":
-                self.log_queue.put(("log", "Note: Anime mode detects all faces in the frame, not a specific character."))
-                self._download_anime_cascade()
-                cascade = get_cascade_classifier(str(self.anime_cascade_path))
-                if cascade is None or (hasattr(cascade, 'empty') and cascade.empty()):
-                    self.log_queue.put(("log", "Notice: Anime Haar cascade classifier unavailable. Falling back to neural face recognition model."))
-            elif self.mode == "Real Faces":
-                if hasattr(cv2, 'data') and hasattr(cv2.data, 'haarcascades'):
-                    profile_cascade_path = os.path.join(cv2.data.haarcascades, 'haarcascade_profileface.xml')  # type: ignore[attr-defined]
-                    profile_cascade = get_cascade_classifier(profile_cascade_path)
-
-            logging.info(f"Starting high-speed multi-core facial recognition scan in {self.mode} mode...")
-            start_time = time.time()
+            for ex_s, ex_e, ex_lbl in excluded_ranges:
+                msg = f"[{video_path.name}] Skipping {ex_lbl} [{ex_s:.1f}s -> {ex_e:.1f}s]"
+                logging.info(msg)
+                self.log_queue.put(("log", msg))
 
             ref_encs_list = self._extract_encodings_list(ref_data)
             ref_anime_feats = self._extract_anime_features_list(ref_data)
 
-            raw_target_indices = list(range(0, total_frames, max(1, self.frame_skip)))
-            if excluded_ranges:
-                target_indices = [
-                    idx for idx in raw_target_indices
-                    if not any(ex_s <= (idx / fps) <= ex_e for ex_s, ex_e, _ in excluded_ranges)
-                ]
-            else:
-                target_indices = raw_target_indices
-            total_targets = len(target_indices)
+            if self.mode == "Anime":
+                if not ref_anime_feats:
+                    self.log_queue.put(("log", "Note: no reference character given, every detected face counts as a match."))
+                self._download_anime_cascade()
+                if get_cascade_classifier(str(self.anime_cascade_path)) is None:
+                    self.log_queue.put(("log", "Notice: Anime Haar cascade classifier unavailable. Falling back to neural face recognition model."))
 
+            logging.info(f"Starting high-speed multi-core facial recognition scan in {self.mode} mode...")
+            start_time = time.time()
             thread_local_data = threading.local()
 
-            def _process_single_frame(item):
-                if len(item) == 3:
-                    target_idx, raw_frame, pre_gray = item
-                else:
-                    target_idx, raw_frame = item
-                    pre_gray = None
-
-                if raw_frame is None or getattr(raw_frame, 'size', 0) == 0:
+            def _process_single_frame(timestamp, raw_frame):
+                if self.is_cancelled or raw_frame is None or getattr(raw_frame, 'size', 0) == 0:
                     return None
 
                 h, w = raw_frame.shape[:2]
                 target_w = 360
                 if w > target_w:
-                    ratio = float(target_w) / float(w)
-                    new_h = int(h * ratio)
-                    small_frame = cv2.resize(raw_frame, (target_w, new_h), interpolation=cv2.INTER_LINEAR)
+                    small_frame = cv2.resize(raw_frame, (target_w, max(1, int(h * target_w / w))), interpolation=cv2.INTER_LINEAR)
                 else:
                     small_frame = raw_frame
-
                 w_resized = small_frame.shape[1]
-                if pre_gray is None and self.mode == "Anime":
-                    pre_gray = cv2.cvtColor(small_frame, cv2.COLOR_BGR2GRAY)
 
                 if self.mode == "Real Faces":
                     rgb_frame = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
-                    face_locations = safe_face_locations(rgb_frame, model="hog")
-
-                    if not hasattr(thread_local_data, 'profile_cascade'):
-                        if hasattr(cv2, 'data') and hasattr(cv2.data, 'haarcascades'):
-                            p_path = os.path.join(cv2.data.haarcascades, 'haarcascade_profileface.xml')
-                            thread_local_data.profile_cascade = get_cascade_classifier(p_path)
-                        else:
-                            thread_local_data.profile_cascade = None
-                            
-                    local_profile_cascade = thread_local_data.profile_cascade
-
-                    if not face_locations and local_profile_cascade and hasattr(local_profile_cascade, 'empty') and not local_profile_cascade.empty():
-                        gray = pre_gray if pre_gray is not None else cv2.cvtColor(small_frame, cv2.COLOR_BGR2GRAY)
-
-                        profiles_right = local_profile_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(30, 30))
-                        for (x, y, w_box, h_box) in profiles_right:
-                            face_locations.append((y, x+w_box, y+h_box, x))
-
-                        flipped_gray = cv2.flip(gray, 1)
-                        profiles_left = local_profile_cascade.detectMultiScale(flipped_gray, scaleFactor=1.1, minNeighbors=4, minSize=(30, 30))
-                        h_img, w_img = gray.shape
-                        for (x, y, w_box, h_box) in profiles_left:
-                            x_real = w_img - (x + w_box)
-                            face_locations.append((y, x_real+w_box, y+h_box, x_real))
-
+                    face_locations = self._locate_real_faces(small_frame, rgb_frame, thread_local_data)
                     if face_locations:
-                        face_encodings = safe_face_encodings(rgb_frame, face_locations)
-
-                        for idx_enc, encoding in enumerate(face_encodings):
-                            if ref_encs_list:
-                                matches = safe_compare_faces(ref_encs_list, encoding, tolerance=self.tolerance)
-                                if any(matches):
-                                    top, right, bottom, left = face_locations[idx_enc]
-                                    center_x = (left + right) / 2.0
-                                    rel_x = center_x / w_resized
-                                    return (target_idx / fps, rel_x)
-                            else:
-                                top, right, bottom, left = face_locations[idx_enc]
-                                center_x = (left + right) / 2.0
-                                rel_x = center_x / w_resized
-                                return (target_idx / fps, rel_x)
+                        for location, encoding in zip(face_locations, safe_face_encodings(rgb_frame, face_locations)):
+                            if not ref_encs_list or any(safe_compare_faces(ref_encs_list, encoding, tolerance=self.tolerance)):
+                                _, right, _, left = location
+                                return (timestamp, (left + right) / 2.0 / w_resized)
 
                 elif self.mode == "Anime":
                     if not hasattr(thread_local_data, 'anime_cascade'):
                         thread_local_data.anime_cascade = get_cascade_classifier(str(self.anime_cascade_path))
-                        
+
                     local_anime_cascade = thread_local_data.anime_cascade
                     faces = []
-                    gray = pre_gray if pre_gray is not None else cv2.cvtColor(small_frame, cv2.COLOR_BGR2GRAY)
+                    gray = cv2.cvtColor(small_frame, cv2.COLOR_BGR2GRAY)
                     if local_anime_cascade is not None and hasattr(local_anime_cascade, 'empty') and not local_anime_cascade.empty():
                         detected = local_anime_cascade.detectMultiScale(gray, scaleFactor=1.06, minNeighbors=3, minSize=(16, 16))
                         if len(detected) == 0:
@@ -4036,142 +4108,260 @@ class ScenePackGenerator:
 
                         if len(faces) == 0:
                             rgb_frame = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
-                            flocs = safe_face_locations(rgb_frame, model="hog")
-                            for (top, right, bottom, left) in flocs:
+                            for (top, right, bottom, left) in safe_face_locations(rgb_frame, model="hog"):
                                 faces.append((left, top, right - left, bottom - top))
 
-                    if len(faces) > 0:
+                    for (x_f, y_f, w_f, h_f) in faces:
                         if ref_anime_feats:
-                            for (x_f, y_f, w_f, h_f) in faces:
-                                crop_bgr = small_frame[y_f:y_f+h_f, x_f:x_f+w_f]
-                                if crop_bgr.size > 0:
-                                    curr_feat = extract_anime_face_features(crop_bgr)
-                                    if any(is_anime_feature_match(ref_f, curr_feat, tolerance=self.tolerance) for ref_f in ref_anime_feats):
-                                        center_x = x_f + w_f / 2.0
-                                        rel_x = center_x / w_resized
-                                        return (target_idx / fps, rel_x)
-                        else:
-                            (x_f, y_f, w_f, h_f) = faces[0]
-                            center_x = x_f + w_f / 2.0
-                            rel_x = center_x / w_resized
-                            return (target_idx / fps, rel_x)
+                            crop_bgr = small_frame[y_f:y_f+h_f, x_f:x_f+w_f]
+                            if crop_bgr.size == 0:
+                                continue
+                            curr_feat = extract_anime_face_features(crop_bgr)
+                            if not any(is_anime_feature_match(ref_f, curr_feat, tolerance=self.tolerance) for ref_f in ref_anime_feats):
+                                continue
+                        return (timestamp, (x_f + w_f / 2.0) / w_resized)
 
                 return None
 
+            def _format_eta(seconds: float) -> str:
+                seconds = max(0.0, seconds)
+                if seconds >= 3600:
+                    return f"{int(seconds // 3600)}h {int(seconds % 3600 // 60)}m"
+                return f"{int(seconds // 60)}m {int(seconds % 60)}s"
+
+            def _report_progress(position: float) -> None:
+                episode_progress = min(1.0, position / duration) if length_known else 0.0
+                composite_progress = (video_index + episode_progress) / float(total_videos)
+                elapsed = time.time() - start_time
+                ep_eta_str = _format_eta(elapsed / episode_progress - elapsed) if episode_progress > 0 else "..."
+
+                if total_videos > 1:
+                    batch_elapsed = time.time() - (batch_start_time if batch_start_time is not None else start_time)
+                    batch_eta_str = _format_eta(batch_elapsed / composite_progress - batch_elapsed) if composite_progress > 0 else "..."
+                    status_text = f"Episode [{video_index + 1}/{total_videos}] '{video_path.name}' ({int(episode_progress*100)}%) | Ep ETA: {ep_eta_str} | Season ETA: ~{batch_eta_str}"
+                    self.log_queue.put(("episode_progress", (video_index + 1, total_videos, video_path.name, episode_progress, composite_progress, ep_eta_str, batch_eta_str)))
+                else:
+                    status_text = f"ETA: {ep_eta_str}  ({int(episode_progress*100)}%)"
+                self.log_queue.put(("progress", composite_progress, status_text))
+
             max_workers = ThreadOptimizer.get_optimal_threads("cpu_scan")
             batch_size = max(32, max_workers * 4)
+            frame_seconds = 1.0 / fps
+            sample_seconds = max(1, self.frame_skip) * frame_seconds
 
-            current_idx = 0
-            target_idx_set = set(target_indices)
-            target_ptr = 0
+            def _skip_excluded(moment: float) -> float:
+                for ex_s, ex_e, _ in excluded_ranges:
+                    if ex_s <= moment <= ex_e:
+                        moment = ex_e + frame_seconds
+                return moment
+
+            # Samples are picked by presentation time, not by frame number: with a variable
+            # frame rate the two drift apart by many seconds.
+            next_sample = _skip_excluded(0.0)
+            position = -frame_seconds
+            last_jump = None
+            last_log = time.time()
+            in_flight: deque = deque()
+
+            def _collect(count: int) -> None:
+                for _ in range(count):
+                    hit = in_flight.popleft().result()
+                    if hit is not None:
+                        timestamps.append(hit)
 
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                while current_idx < total_frames:
-                    if getattr(self, 'is_cancelled', False):
-                        logging.info("Scene extraction cancelled by user.")
+                while not self.is_cancelled and not (length_known and next_sample >= duration):
+                    # Jump over long gaps (skipped intro, sparse sampling) instead of decoding through them
+                    jump = next_sample - position > 60 * frame_seconds and next_sample != last_jump
+                    if jump:
+                        last_jump = next_sample
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(next_sample * fps)))
+                    if not cap.grab():
                         break
-
-                    batch_frames = []
-                    while len(batch_frames) < batch_size and current_idx < total_frames:
-                        # Advance target pointer to next target index
-                        while target_ptr < len(target_indices) and target_indices[target_ptr] < current_idx:
-                            target_ptr += 1
-
-                        # If next target is far ahead (e.g. skipped intro/outro or large gap), seek directly
-                        if target_ptr < len(target_indices):
-                            next_target = target_indices[target_ptr]
-                            if next_target - current_idx > 60:
-                                cap.set(cv2.CAP_PROP_POS_FRAMES, next_target)
-                                current_idx = next_target
-
-                        ret = cap.grab()
-                        if not ret:
-                            current_idx = total_frames
-                            break
-
-                        if current_idx in target_idx_set:
-                            ret_ret, frame = cap.retrieve()
-                            if ret_ret and frame is not None:
-                                batch_frames.append((current_idx, frame))
-                        current_idx += 1
-
-                    if not batch_frames:
+                    reported = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+                    if reported > 0 and (jump or reported > position):
+                        position = reported
+                    else:
+                        position = next_sample if jump else position + frame_seconds
+                    if position + frame_seconds / 2 < next_sample:
                         continue
 
-                    results = list(executor.map(_process_single_frame, batch_frames))
+                    ok, frame = cap.retrieve()
+                    next_sample = _skip_excluded(max(next_sample + sample_seconds, position + frame_seconds / 2))
+                    if not ok or frame is None:
+                        continue
+                    total_scanned += 1
+                    in_flight.append(executor.submit(_process_single_frame, max(0.0, position), frame))
 
-                    for res in results:
-                        if res is not None:
-                            timestamps.append(res)
-
-                    current_frame = batch_frames[-1][0]
-                    episode_progress = min(1.0, current_frame / total_frames)
-                    composite_progress = (video_index + episode_progress) / float(total_videos)
-                    elapsed = time.time() - start_time
-                    eta_seconds = (elapsed / episode_progress) - elapsed if episode_progress > 0 else 0
-
-                    ep_mins = int(eta_seconds // 60)
-                    ep_secs = int(eta_seconds % 60)
-                    ep_eta_str = f"{ep_mins}m {ep_secs}s"
-
-                    if total_videos > 1:
-                        b_start = batch_start_time if batch_start_time is not None else start_time
-                        batch_elapsed = time.time() - b_start
-                        if composite_progress > 0:
-                            batch_eta_secs = max(0.0, (batch_elapsed / composite_progress) - batch_elapsed)
-                        else:
-                            batch_eta_secs = 0.0
-
-                        if batch_eta_secs >= 3600:
-                            b_hrs = int(batch_eta_secs // 3600)
-                            b_mins = int((batch_eta_secs % 3600) // 60)
-                            batch_eta_str = f"{b_hrs}h {b_mins}m"
-                        else:
-                            b_mins = int(batch_eta_secs // 60)
-                            b_secs = int(batch_eta_secs % 60)
-                            batch_eta_str = f"{b_mins}m {b_secs}s"
-
-                        status_text = f"Episode [{video_index + 1}/{total_videos}] '{video_path.name}' ({int(episode_progress*100)}%) | Ep ETA: {ep_eta_str} | Season ETA: ~{batch_eta_str}"
-                        if hasattr(self, "log_queue") and self.log_queue:
-                            self.log_queue.put(("episode_progress", (video_index + 1, total_videos, video_path.name, episode_progress, composite_progress, ep_eta_str, batch_eta_str)))
-                    else:
-                        status_text = f"ETA: {ep_eta_str}  ({int(episode_progress*100)}%)"
-
-                    if hasattr(self, "log_queue") and self.log_queue:
-                        self.log_queue.put(("progress", composite_progress, status_text))
-
-                    if len(timestamps) % (batch_size * 2) < batch_size:
-                        logging.info(f"[{video_path.name}] Scanned {min(current_frame, total_frames)}/{total_frames} frames ({int(episode_progress*100)}%)...")
-                        gc.collect()
-
+                    # Keep the queue of decoded frames below ~400 MB; one 4K frame alone takes 25 MB
+                    limit = max(max_workers, min(batch_size, 400_000_000 // max(1, frame.nbytes)))
+                    if len(in_flight) >= limit:
+                        _collect(len(in_flight) - limit + max_workers)
+                        _report_progress(position)
+                        if time.time() - last_log >= 10:
+                            last_log = time.time()
+                            done = f"{int(min(1.0, position / duration) * 100)}%" if length_known else f"{position:.0f}s"
+                            logging.info(f"[{video_path.name}] Scanned {done}...")
+                _collect(len(in_flight))
         finally:
             cap.release()
             gc.collect()
 
-        self.log_queue.put(("progress", 1.0, "Scan Complete"))
+        self._check_cancelled()
+        self.log_queue.put(("progress", (video_index + 1) / float(total_videos), "Scan Complete"))
 
-        duration = self._get_video_duration(video_path)
         merged_intervals = self.merge_intervals(timestamps, padding_before, padding_after, duration, max_gap_tolerance, min_scene_duration)
-
         if excluded_ranges:
             merged_intervals = self.filter_excluded_intervals(merged_intervals, excluded_ranges)
 
-        # Performance and throughput telemetry
-        total_scanned = len(target_indices) if 'target_indices' in locals() else (total_frames // max(1, self.frame_skip))
         scan_sec = max(0.001, time.time() - start_time)
-        scan_rate = total_scanned / scan_sec
-        v_dur = duration if (duration and duration > 0 and duration != float('inf')) else 1.0
-        realtime_x = v_dur / scan_sec
-        total_detected_dur = sum((it[1] - it[0]) if len(it) == 2 else (it[2] - it[1]) if len(it) >= 4 else (it[1] - it[0]) for it in merged_intervals)
+        realtime_x = (duration if length_known else 1.0) / scan_sec
         perf_log = (
             f"[PERF] Scan Complete: {total_scanned} frames processed in {scan_sec:.2f}s "
-            f"({scan_rate:.1f} fps, {realtime_x:.2f}x realtime) | Hits: {len(timestamps)} raw -> {len(merged_intervals)} scenes ({total_detected_dur:.1f}s total)"
+            f"({total_scanned / scan_sec:.1f} fps, {realtime_x:.2f}x realtime) | Hits: {len(timestamps)} raw -> "
+            f"{len(merged_intervals)} scenes ({sum(it[1] - it[0] for it in merged_intervals):.1f}s total)"
         )
         logging.info(perf_log)
-        if hasattr(self, "log_queue") and self.log_queue:
-            self.log_queue.put(("log", perf_log))
-
+        self.log_queue.put(("log", perf_log))
         return merged_intervals
+
+    def discover_characters(self, video_path: Any, crops_dir: Optional[Path] = None,
+                            on_progress: Optional[Callable[[float, str], None]] = None) -> List[dict]:
+        """
+        Samples the video, groups the faces it finds into characters and saves one portrait per character.
+        Beside every portrait it stores the character's features, so the scan later matches against the
+        real detections and not against a single small picture. After cancel() returns what it has so far.
+        """
+        parsed = parse_video_paths(video_path)
+        if not parsed or not parsed[0].is_file():
+            raise FileNotFoundError(f"Video file not found: {video_path}")
+        video = parsed[0]
+        anime = self.mode == "Anime"
+        if anime:
+            self._download_anime_cascade()
+
+        cap = cv2.VideoCapture(str(video))
+        if not cap.isOpened():
+            raise IOError(f"Could not open video file: {video.name}")
+        thread_local_data = threading.local()
+
+        def _faces_in(frame):
+            """Returns (features, face area, portrait) for every face in one full-size frame."""
+            if self.is_cancelled:
+                return []
+            h, w = frame.shape[:2]
+            scale = max(1.0, w / 360.0)
+            small = cv2.resize(frame, (360, max(1, int(h / scale)))) if scale > 1.0 else frame
+            boxes, encodings = [], []
+            if anime:
+                if not hasattr(thread_local_data, 'cascade'):
+                    thread_local_data.cascade = get_cascade_classifier(str(self.anime_cascade_path))
+                if thread_local_data.cascade is not None:
+                    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                    found = thread_local_data.cascade.detectMultiScale(gray, scaleFactor=1.05, minNeighbors=3, minSize=(20, 20))
+                    if len(found) == 0:
+                        found = thread_local_data.cascade.detectMultiScale(gray, scaleFactor=1.05, minNeighbors=2, minSize=(20, 20))
+                    boxes = [(y, x + fw, y + fh, x) for (x, y, fw, fh) in found]
+                else:
+                    boxes = safe_face_locations(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
+            else:
+                rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+                boxes = self._locate_real_faces(small, rgb, thread_local_data)
+                encodings = safe_face_encodings(rgb, boxes) if boxes else []
+                boxes = boxes[:len(encodings)]
+
+            results = []
+            for i, (top, right, bottom, left) in enumerate(boxes):
+                if anime:
+                    # Same tight crop the scan compares against, so stored features match it directly
+                    features = extract_anime_face_features(small[max(0, top):bottom, max(0, left):right])
+                else:
+                    features = encodings[i]
+                portrait = make_square_crop(frame, *(int(v * scale) for v in (top, right, bottom, left)))
+                if features is None or portrait is None:
+                    continue
+                if portrait.shape[0] > 320:
+                    portrait = cv2.resize(portrait, (320, 320), interpolation=cv2.INTER_AREA)
+                results.append((features, (right - left) * (bottom - top), portrait))
+            return results
+
+        clusters: List[dict] = []
+        examples_per_character = 12
+
+        def _assign(features, area, portrait):
+            best, best_score = None, 0.0
+            for cluster in clusters:
+                if anime:
+                    if any(is_anime_feature_match(known, features) for known in cluster["anime_features"]):
+                        best = cluster
+                        break
+                else:
+                    score = 0.55 - float(np.min(np.linalg.norm(np.asarray(cluster["encodings"]) - features, axis=1)))
+                    if score >= 0 and (best is None or score > best_score):
+                        best, best_score = cluster, score
+            if best is None:
+                best = {"id": 0, "count": 0, "encodings": [], "anime_features": [], "_area": -1, "_portrait": None}
+                clusters.append(best)
+            best["count"] += 1
+            known = best["anime_features" if anime else "encodings"]
+            if len(known) < examples_per_character:
+                known.append(features)
+            if area > best["_area"]:
+                best["_area"], best["_portrait"] = area, portrait
+
+        faces_found = sampled = 0
+        try:
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            fps = fps if fps and fps > 0 else 24.0
+            duration = self._get_video_duration(video)
+            step = max(1, int(fps * 0.3))
+            max_workers = ThreadOptimizer.get_optimal_threads("gallery_scan")
+            frame_index = 0
+            batch = []
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                while not self.is_cancelled:
+                    grabbed = cap.grab()
+                    if grabbed and frame_index % step == 0:
+                        ok, frame = cap.retrieve()
+                        if ok and frame is not None:
+                            batch.append(frame)
+                            sampled += 1
+                    frame_index += 1
+                    if batch and (not grabbed or len(batch) >= max_workers * 2):
+                        for faces in executor.map(_faces_in, batch):
+                            for face in faces:
+                                _assign(*face)
+                                faces_found += 1
+                        batch = []
+                        if on_progress:
+                            done = min(1.0, frame_index / fps / duration) if 0 < duration < float("inf") else 0.0
+                            on_progress(done, f"Scanning... {int(done * 100)}% (Sampled {sampled} frames, found {faces_found} face(s), {len(clusters)} character(s))")
+                    if not grabbed:
+                        break
+        finally:
+            cap.release()
+            gc.collect()
+
+        clusters.sort(key=lambda c: c["count"], reverse=True)
+        if clusters:
+            crops_dir = Path(crops_dir) if crops_dir else make_picture_dir("focus_gallery_")
+            crops_dir.mkdir(parents=True, exist_ok=True)
+        for number, cluster in enumerate(clusters, start=1):
+            cluster["id"] = number
+            portrait = cluster.pop("_portrait")
+            cluster.pop("_area")
+            crop_path = crops_dir / f"character_{number}.png"
+            ok, png = cv2.imencode(".png", portrait)
+            if ok:
+                crop_path.write_bytes(png.tobytes())
+            cluster["crop_path"] = str(crop_path)
+            if anime:
+                hair, full, dhash = zip(*cluster["anime_features"])
+                np.savez_compressed(crop_path.with_suffix(".npz"), hair=np.array(hair), full=np.array(full), dhash=np.array(dhash))
+            else:
+                np.savez_compressed(crop_path.with_suffix(".npz"), encodings=np.array(cluster["encodings"]))
+        logging.info(f"Character gallery: {faces_found} face(s) in {sampled} sampled frames grouped into {len(clusters)} character(s).")
+        return clusters
 
     def get_video_bitrate(self, video_path: Union[str, Path]) -> int:
         """Returns the source video bitrate in bits per second (bps) with caching."""
@@ -4223,6 +4413,159 @@ class ScenePackGenerator:
         self._cached_bitrates[str(v_path)] = 3_000_000
         return 3_000_000
 
+    @staticmethod
+    def _rate_control_args(codec: str, export_quality: str, source_bps: Callable[[], int]) -> List[str]:
+        """Translates a quality preset into the rate control options of the chosen encoder."""
+        quality_str = export_quality.lower()
+        is_auto_source = any(k in quality_str for k in ("auto", "source", "źródł", "dopasuj", "match"))
+
+        if is_auto_source:
+            # Add 15% safety headroom so re-encoding maintains visual fidelity without file size bloating
+            target_bps = max(1_200_000, min(35_000_000, int(source_bps() * 1.15)))
+            b_val = f"{int(target_bps / 1000)}k"
+            maxrate_val = f"{int(target_bps * 1.5 / 1000)}k"
+            buf_val = f"{int(target_bps * 2.0 / 1000)}k"
+            crf_val, q_val = '18', None
+        elif "max" in quality_str or "master" in quality_str or "14" in quality_str:
+            crf_val, q_val, b_val, maxrate_val, buf_val = '14', '85', '35M', '50M', '70M'
+        elif "high" in quality_str or "wysoka" in quality_str or "16" in quality_str or "17" in quality_str:
+            crf_val, q_val, b_val, maxrate_val, buf_val = '16', '75', '20M', '28M', '40M'
+        elif "low" in quality_str or "draft" in quality_str or "szkic" in quality_str or "4" in quality_str:
+            crf_val, q_val, b_val, maxrate_val, buf_val = '24', '42', '4M', '6M', '8M'
+        else:  # Medium / Standard
+            crf_val, q_val, b_val, maxrate_val, buf_val = '20', '58', '10M', '15M', '20M'
+
+        bitrate = ['-b:v', b_val, '-maxrate', maxrate_val, '-bufsize', buf_val]
+        if 'libsvtav1' in codec:
+            if is_auto_source:
+                return ['-crf', '24', '-preset', '7']
+            crf, preset = {'14': ('18', '5'), '16': ('22', '6'), '24': ('34', '9')}.get(crf_val, ('28', '7'))
+            return ['-crf', crf, '-preset', preset]
+        if 'prores' in codec:
+            if "low" in quality_str or "draft" in quality_str:
+                return ['-profile:v', '0']
+            if "medium" in quality_str:
+                return ['-profile:v', '1']
+            return ['-profile:v', '3' if ("max" in quality_str or "master" in quality_str) else '2']
+        if codec in ('libx264', 'libx265'):
+            return ['-crf', crf_val, '-maxrate', maxrate_val, '-bufsize', buf_val] if is_auto_source else ['-crf', crf_val]
+        if 'videotoolbox' in codec:
+            return bitrate if is_auto_source else ['-q:v', q_val] + bitrate
+        if 'nvenc' in codec:
+            return bitrate if is_auto_source else ['-cq', crf_val] + bitrate
+        if 'amf' in codec:
+            # AMD Advanced Media Framework (VCN ASIC encoder)
+            return ['-quality', "speed" if ("draft" in quality_str or "low" in quality_str) else "quality"] + bitrate
+        return bitrate
+
+    def _hdr_filter(self, color_meta: dict) -> str:
+        """
+        Filter that brings an HDR or wide-gamut source down to Rec.709, or "" for ordinary video.
+        PQ and HLG need real tone mapping: read as plain gamma they come out grey and washed out.
+        """
+        if not color_meta.get("is_hdr"):
+            return ""
+        if color_meta.get("color_transfer") in ("smpte2084", "arib-std-b67"):
+            if self._hdr_support is None:
+                filters = self.run_subprocess([str(self.ffmpeg_path), '-hide_banner', '-filters'], capture_output=True, text=True).stdout or ""
+                scale_help = self.run_subprocess([str(self.ffmpeg_path), '-hide_banner', '-h', 'filter=scale'], capture_output=True, text=True).stdout or ""
+                self._hdr_support = "zscale" if " zscale " in filters and " tonemap " in filters else ("scale" if "out_transfer" in scale_help else "none")
+            if self._hdr_support == "zscale":
+                return ("zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,"
+                        "zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+            if self._hdr_support == "scale":
+                return ("scale=out_color_matrix=bt709:out_primaries=bt709:out_transfer=bt709:out_range=tv:intent=perceptual,"
+                        "format=yuv420p")
+            logging.warning("This FFmpeg build cannot tone-map HDR; colours will look flat. Install a newer FFmpeg.")
+        return "colorspace=iall=bt2020:all=bt709:itrc=bt2020-10:trc=bt709:format=yuv420p"
+
+    def _picture_layout(self, source: Path, aspect_ratio: str, auto_crop: bool) -> dict:
+        """Crop box inside the source and the picture size that comes out of the chosen aspect mode."""
+        info = self._probe_source(source)
+        width, height = info["width"], info["height"]
+        aspect = aspect_ratio.lower()
+        mode = "original"
+        if "9:16" in aspect:
+            mode = "blur" if any(k in aspect for k in ("blur", "rozm", "tł", "background")) else "vertical"
+            if not info["known"]:
+                raise RuntimeError(f"Could not read the picture size of '{source.name}'.")
+
+        crop = (width, height, 0, 0)
+        if auto_crop:
+            found = re.match(r"crop=(\d+):(\d+):(\d+):(\d+)$", self._detect_letterbox_crop(source) or "")
+            if found:
+                crop = tuple(int(v) for v in found.groups())
+        cw, ch = crop[:2]
+        size, sar = (cw, ch), info["sar"]
+        if mode != "original":
+            # Vertical modes measure in square pixels
+            cw, sar = int(cw * sar / 2) * 2, 1.0
+            size = (math.ceil(ch * 9 / 32) * 2, ch // 2 * 2)
+            if mode == "vertical" and size[0] > cw:
+                size = (cw, min(ch, int(cw * 16 / 9)) // 2 * 2)
+        return {"known": info["known"], "mode": mode, "source": (width, height), "crop": crop,
+                "source_sar": info["sar"], "sar": sar, "size": size}
+
+    @staticmethod
+    def _picture_filter(layout: dict, avg_x: float, canvas: Optional[Tuple[int, int]]) -> str:
+        """Builds the crop/scale part of the filter chain for one clip."""
+        width, height = layout["source"]
+        cw, ch, cx, cy = layout["crop"]
+        steps = [f"crop={cw}:{ch}:{cx}:{cy}"] if (cw, ch) != (width, height) else []
+        square = "scale=trunc(iw*sar/2)*2:ih,setsar=1"
+
+        if layout["mode"] != "original":
+            sar = layout["source_sar"]
+            if abs(sar - 1.0) > 0.001:
+                steps.append(square)
+            w, h = layout["size"]
+            if layout["mode"] == "vertical":
+                # avg_x is measured on the full picture, so move it into the cropped one
+                centre = (avg_x * width - cx) * sar
+                x = int(max(0, min(int(cw * sar / 2) * 2 - w, centre - w / 2)))
+                steps.append(f"crop={w}:{h}:{x}:{(ch - h) // 2}")
+            else:
+                w, h = canvas or (w, h)
+                before = "".join(f"{s}," for s in steps)
+                return (f"{before}split=2[fg][bg];"
+                        f"[bg]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},boxblur=20:20[bg2];"
+                        f"[fg]scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2[fg2];"
+                        f"[bg2][fg2]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2,setsar=1")
+
+        if canvas:
+            if abs(layout["sar"] - 1.0) > 0.001:
+                steps.append(square)
+            steps.append(f"scale={canvas[0]}:{canvas[1]}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                         f"pad={canvas[0]}:{canvas[1]}:(ow-iw)/2:(oh-ih)/2,setsar=1")
+        elif layout["known"] and (layout["size"][0] % 2 or layout["size"][1] % 2):
+            steps.append("crop=trunc(iw/2)*2:trunc(ih/2)*2")
+        return ",".join(steps)
+
+    def _plan_audio(self, sources: List[Path], audio_track_index: Any) -> Tuple[int, Dict[Path, List[Optional[int]]]]:
+        """
+        Decides which audio stream of each source feeds each output track. None stands for silence, so
+        every clip has the same tracks even when an episode lacks a dub or has no sound at all.
+        """
+        multi = audio_track_index in (-1, "-1", "all", "multi", "both")
+        wanted = 0 if multi else max(0, int(audio_track_index))
+        # A file ffprobe could not read is assumed to have what was asked for
+        counts = {src: len(info["audio"]) if (info := self._probe_source(src))["known"] else wanted + 1 for src in sources}
+        tracks = max(counts.values()) if multi else min(1, max(counts.values()))
+        plan: Dict[Path, List[Optional[int]]] = {}
+        for src in sources:
+            if multi:
+                plan[src] = [k if k < counts[src] else None for k in range(tracks)]
+                continue
+            index: Optional[int] = wanted
+            if tracks and wanted >= counts[src]:
+                index = 0 if counts[src] else None
+                msg = (f"'{src.name}' has no audio track {wanted + 1}, using its first track." if counts[src]
+                       else f"'{src.name}' has no sound, its clips will be silent.")
+                logging.warning(msg)
+                self.log_queue.put(("log", msg))
+            plan[src] = [index] * tracks
+        return tracks, plan
+
     def extract_and_concat(
         self,
         video_path: Path,
@@ -4240,459 +4583,356 @@ class ScenePackGenerator:
         deinterlace: bool = False,
         export_fps: Optional[float] = None,
         **kwargs: Any
-    ):
+    ) -> Optional[Path]:
+        """
+        Renders the intervals and joins them into one scenepack. Returns the file actually written
+        (its extension changes when the codec does not fit the container), or None without intervals.
+
+        Every clip is encoded as an exact number of frames plus exactly as many audio samples, and the
+        sound is compressed once, after joining. Joining separately compressed clips left a gap at every
+        cut and pushed the sound later with each one.
+        """
         if not intervals:
             logging.warning("No scenes to extract.")
-            return
+            return None
 
-        target_ext = output_path.suffix.lower().lstrip('.') if (output_path and output_path.suffix) else "mp4"
-        if container_format and container_format.lower() != "auto":
-            target_ext = container_format.lower().lstrip('.')
-            if output_path and output_path.suffix.lower() != f".{target_ext}":
-                output_path = output_path.with_suffix(f".{target_ext}")
+        clips = []
+        for item, (src, start, end) in zip(intervals, iter_clips(intervals, video_path or output_path)):
+            avg_x = float(item[3] if len(item) >= 4 else (item[2] if len(item) > 2 else 0.5))
+            clips.append((src, start, end, avg_x))
+        sources = list(dict.fromkeys(clip[0] for clip in clips))
+        missing = [src for src in sources if not src.exists()]
+        if missing:
+            msg = f"Source video not found: {missing[0]}" + (f" (and {len(missing) - 1} more)" if len(missing) > 1 else "") + ". Is the drive connected?"
+            if len(missing) == len(sources):
+                raise FileNotFoundError(msg)
+            logging.warning(msg)
+            self.log_queue.put(("log", f"[WARNING] {msg}"))
 
         codec, extra_args = self._get_best_video_codec_and_args(selected_codec=video_codec)
-        if "prores" in codec.lower() and target_ext == "mp4":
-            logging.info("Apple ProRes requires QuickTime MOV or MKV container. Switching export to .mov.")
-            target_ext = "mov"
-            if output_path:
-                output_path = output_path.with_suffix(".mov")
+        output_path = Path(output_path)
+        if container_format and container_format.lower() != "auto":
+            output_path = apply_container_extension(output_path, container_format)
+        elif output_path.suffix.lower() not in VIDEO_EXTENSIONS:
+            output_path = apply_container_extension(output_path, "mp4")
+        target_ext = output_path.suffix.lower().lstrip('.')
+        required_ext = {"mp4": "mov"} if "prores" in codec.lower() else ({"mov": "mp4"} if "av1" in codec.lower() else {})
+        if target_ext in required_ext:
+            msg = f"{'Apple ProRes' if 'prores' in codec.lower() else 'AV1'} cannot be stored in .{target_ext}. Switching export to .{required_ext[target_ext]}."
+            logging.info(msg)
+            self.log_queue.put(("log", msg))
+            target_ext = required_ext[target_ext]
+            output_path = apply_container_extension(output_path, target_ext)
 
-        temp_parent = Path(output_path).parent if output_path and Path(output_path).parent.exists() else None
+        for src in sources:
+            if output_path.resolve() == src.resolve() or (output_path.exists() and src.exists() and output_path.samefile(src)):
+                raise ValueError(f"'{output_path.name}' is one of the source videos. Choose a different output name so the original is not overwritten.")
+
         try:
-            temp_dir = Path(tempfile.mkdtemp(prefix="scenepack_tmp_", dir=str(temp_parent) if temp_parent else None))
-        except Exception as e:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            temp_dir = Path(tempfile.mkdtemp(prefix="scenepack_tmp_", dir=str(output_path.parent)))
+        except OSError as e:
             logging.warning(f"Could not create temp dir on target volume ({e}), falling back to system temp.")
             temp_dir = Path(tempfile.mkdtemp(prefix="scenepack_tmp_"))
-        concat_list_path = temp_dir / "concat_list.txt"
-
-        # Determine intermediate chunk file extension for lossless demuxing
-        if target_ext == "mkv":
-            chunk_ext = "mkv"
-        elif target_ext == "mov" or "prores" in codec.lower():
-            chunk_ext = "mov"
-        else:
-            chunk_ext = "mp4"
 
         try:
-            render_cfg = {
-                "mode": getattr(self, "mode", "Real Faces"),
-                "video_name": video_path.name if video_path else output_path.name,
+            SystemTelemetry.log_system_telemetry(target_path=output_path.parent, session_config={
+                "mode": self.mode,
+                "video_name": ", ".join(src.name for src in sources),
                 "video_codec": codec,
                 "container": target_ext,
                 "quality": export_quality,
-                "aspect_ratio": aspect_ratio,
-                "audio_track": audio_track_index,
                 "export_xml": export_timeline_xml,
-                "export_clips_folder": export_clips_folder,
-                "audio_normalize": audio_normalize,
-                "deinterlace": deinterlace,
-                "export_fps": export_fps
-            }
-            SystemTelemetry.log_system_telemetry(target_path=output_path.parent, session_config=render_cfg, queue=getattr(self, "log_queue", None))
-            logging.info(f"Extracting scenes in parallel via FFmpeg (codec: {codec}, format: {target_ext}, audio track: {audio_track_index})...")
-            if hasattr(self, "log_queue") and self.log_queue:
-                self.log_queue.put(("log", f"Rendering with Hardware Acceleration: using video encoder '{codec}' [Container: .{target_ext}] (audio track: {audio_track_index + 1})."))
+                "export_clips_folder": export_clips_folder
+            }, queue=self.log_queue)
+            self.log_queue.put(("log", f"Rendering {len(clips)} clip(s) with '{codec}' [Container: .{target_ext}]."))
 
-            # Pre-warm metadata caches (fps, color space, letterbox crop, bitrate) before launching parallel threads
-            all_src_videos = set()
-            for it in intervals:
-                s_vid = it[0] if len(it) >= 4 and isinstance(it[0], (str, Path)) else video_path
-                if s_vid:
-                    all_src_videos.add(Path(s_vid))
-            for s_vid in all_src_videos:
-                try:
-                    self._get_video_fps(s_vid)
-                    self._probe_color_metadata(s_vid)
-                    self.get_video_bitrate(s_vid)
-                    if auto_crop_black_bars and "9:16" not in aspect_ratio:
-                        self._detect_letterbox_crop(s_vid)
-                except Exception:
-                    pass
+            # Probe every source once, before the parallel workers start
+            seconds_used: Dict[Path, float] = {}
+            for src, start, end, _ in clips:
+                seconds_used[src] = seconds_used.get(src, 0.0) + max(0.0, end - start)
+            main_source = max(sources, key=lambda s: seconds_used[s])
+            source_fps, layouts, hdr_filters = {}, {}, {}
+            for src in sources:
+                self._check_cancelled()
+                source_fps[src] = fps_to_fraction(self._get_video_fps(src))
+                layouts[src] = self._picture_layout(src, aspect_ratio, auto_crop_black_bars)
+                hdr_filters[src] = self._hdr_filter(self._probe_color_metadata(src))
+            audio_tracks, audio_plan = self._plan_audio(sources, audio_track_index)
 
-            total_segments = len(intervals)
+            # One file has one frame rate and one picture size: episodes that differ follow the most used one
+            fps = fps_to_fraction(float(export_fps)) if export_fps is not None and export_fps > 0 else source_fps[main_source]
+            canvas = None
+            if all(layouts[src]["known"] for src in sources) and len({(layouts[src]["size"], round(layouts[src]["sar"], 3)) for src in sources}) > 1:
+                width, height = layouts[main_source]["size"]
+                canvas = (max(2, round(width * layouts[main_source]["sar"] / 2) * 2), max(2, height // 2 * 2))
+                msg = f"Sources differ in picture size, fitting every clip to {canvas[0]}x{canvas[1]}."
+                logging.info(msg)
+                self.log_queue.put(("log", msg))
+
+            total_segments = len(clips)
             completed_count = 0
             count_lock = threading.Lock()
+            track_scale = fps.numerator * math.ceil(10000 / fps.numerator)
+            # FFmpeg cannot store AV1 in MOV; MOV keeps exact frame times for everything else
+            chunk_ext = "mp4" if "av1" in codec.lower() else "mov"
+            pix_fmt = 'yuv422p10le' if 'prores' in codec.lower() else 'yuv420p'
 
-            def process_segment(index_and_interval):
+            def process_segment(index_and_clip):
+                """Encodes one clip. Returns (video chunk, audio chunk, source start, frame count) or an error text."""
                 nonlocal completed_count
-                i, interval = index_and_interval
-                if len(interval) >= 4 and isinstance(interval[0], (str, Path)):
-                    src_video = Path(interval[0])
-                    start = float(interval[1])
-                    end = float(interval[2])
-                    avg_x = float(interval[3])
-                else:
-                    src_video = Path(video_path) if video_path else Path(interval[0])
-                    start = float(interval[0])
-                    end = float(interval[1])
-                    avg_x = float(interval[2]) if len(interval) > 2 else 0.5
+                i, (src, start, end, avg_x) = index_and_clip
+                self._check_cancelled()
 
-                chunk_path = temp_dir / f"chunk_{i:04d}.{chunk_ext}"
-                duration = end - start
+                # Cut on whole source frames, so the file and the exported timelines agree
+                src_rate = source_fps[src]
+                first_frame = max(0, round(start * src_rate))
+                last_frame = max(first_frame + 1, round(end * src_rate))
+                frames = max(1, round((last_frame - first_frame) / src_rate * fps))
+                samples = round(frames * 48000 / fps)
+                clip_start = float(first_frame / src_rate)
+                clip_seconds = float(frames / fps)
 
-                src_fps = self._get_video_fps(src_video)
-                target_fps = float(export_fps) if (export_fps is not None and export_fps > 0) else (src_fps if src_fps > 0 else 24.0)
-                if abs(target_fps - 23.976) < 0.01:
-                    fps_tag = ",fps=24000/1001"
-                elif abs(target_fps - 29.97) < 0.01:
-                    fps_tag = ",fps=30000/1001"
-                elif abs(target_fps - 59.94) < 0.02:
-                    fps_tag = ",fps=60000/1001"
-                elif abs(target_fps - round(target_fps)) < 0.001:
-                    fps_tag = f",fps={int(round(target_fps))}"
-                else:
-                    fps_tag = f",fps={target_fps:.3f}"
+                video_chunk = temp_dir / f"chunk_{i:04d}.{chunk_ext}"
+                audio_chunk = temp_dir / f"audio_{i:04d}.mov"
+                layout = layouts[src]
+                pre = ("bwdif=mode=0:parity=-1:deint=1," if deinterlace else "") + (f"{hdr_filters[src]}," if hdr_filters[src] else "")
+                picture = self._picture_filter(layout, avg_x, canvas)
+                timing = f"fps={fps.numerator}/{fps.denominator}:start_time=0,tpad=stop_mode=clone:stop=-1,trim=end_frame={frames}"
+                video_filter = f"{pre}{picture}{',' if picture else ''}{timing}"
 
-                # Deinterlacing filter for raw TV/DVD footage
-                deint_filter = "bwdif=mode=0:parity=-1:deint=1," if deinterlace else ""
+                audio_filter = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,aresample=async=1:first_pts=0"
+                if audio_normalize:
+                    # loudnorm works at 192 kHz internally, so return to 48 kHz before counting samples
+                    audio_filter += ",loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000"
+                audio_filter += f",apad,atrim=end_sample={samples}"
 
-                # Check for HDR Wide Color Gamut in source video
-                color_meta = self._probe_color_metadata(src_video)
-                is_hdr = color_meta.get("is_hdr", False)
-                hdr_tonemap = "colorspace=iall=bt2020:all=bt709:itrc=bt2020-10:trc=bt709:format=yuv420p," if is_hdr else ""
-
-                # Auto-detect cinematic black bars (letterbox/pillarbox)
-                crop_filter = ""
-                if auto_crop_black_bars and "9:16" not in aspect_ratio:
-                    detected_crop = self._detect_letterbox_crop(src_video)
-                    if detected_crop:
-                        crop_filter = f"{detected_crop},"
-
-                vf_filter = f"{deint_filter}{hdr_tonemap}{crop_filter}setpts=PTS-STARTPTS{fps_tag}"
-                aspect_lower = aspect_ratio.lower()
-                if "9:16" in aspect_ratio and ("vert" in aspect_lower or "auto" in aspect_lower or "pion" in aspect_lower or "vertical" in aspect_lower):
-                    vf_filter = f"{deint_filter}{hdr_tonemap}crop='ceil(ih*9/32)*2':'ceil(ih/2)*2':'max(0,min(iw-ceil(ih*9/32)*2,floor(iw*{avg_x}-ceil(ih*9/32))))':0,setpts=PTS-STARTPTS{fps_tag}"
-                elif "9:16" in aspect_ratio and ("blur" in aspect_lower or "rozm" in aspect_lower or "tł" in aspect_lower or "background" in aspect_lower):
-                    vf_filter = f"[0:v]{deint_filter}{hdr_tonemap}split=2[fg][bg];[bg]scale='ceil(ih*9/32)*2':'ceil(ih/2)*2':force_original_aspect_ratio=increase,crop='ceil(ih*9/32)*2':'ceil(ih/2)*2',boxblur=20:20[bg2];[fg]scale='ceil(ih*9/32)*2':'ceil(ih/2)*2':force_original_aspect_ratio=decrease[fg2];[bg2][fg2]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2,setpts=PTS-STARTPTS{fps_tag}"
+                def build(hwaccel: List[str]) -> List[str]:
+                    cmd = [str(self.ffmpeg_path), '-y', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1'] + hwaccel + [
+                        # A hair early: Matroska rounds frame times to 1 ms and would lose the first frame
+                        '-ss', f"{max(0.0, clip_start - 0.003):.6f}",
+                        '-t', f"{clip_seconds + 1.0:.3f}",
+                        '-i', str(src)
+                    ]
+                    plan = audio_plan[src]
+                    if None in plan:
+                        cmd += ['-f', 'lavfi', '-t', f"{clip_seconds + 1.0:.3f}", '-i', 'anullsrc=r=48000:cl=stereo']
+                    if plan:
+                        for track in plan:
+                            cmd += ['-map', '1:a:0' if track is None else f'0:a:{track}']
+                        cmd += ['-af', audio_filter, '-c:a', 'pcm_s16le', '-map_chapters', '-1', str(audio_chunk)]
+                    if layout["mode"] == "blur":
+                        cmd += ['-filter_complex', f"[0:V:0]{video_filter}[picture]", '-map', '[picture]']
+                    else:
+                        cmd += ['-map', '0:V:0', '-vf', video_filter]
+                    return cmd + ['-c:v', codec] + extra_args + self._rate_control_args(
+                        codec, export_quality, lambda: self.get_video_bitrate(src)
+                    ) + [
+                        '-g', '24', '-keyint_min', '24', '-bf', '0',
+                        '-pix_fmt', pix_fmt,
+                        '-max_muxing_queue_size', '2048',
+                        '-video_track_timescale', str(track_scale),
+                        # The source's chapters would make a two-second clip claim the length of the episode
+                        '-map_chapters', '-1',
+                        str(video_chunk)
+                    ]
 
                 hwaccel_flags = self._get_hwaccel_args()
-                cmd = [
-                    str(self.ffmpeg_path), '-y',
-                    '-hide_banner', '-loglevel', 'error'
-                ] + hwaccel_flags + [
-                    '-ss', str(start),
-                    '-accurate_seek',
-                    '-i', str(src_video),
-                    '-t', str(duration),
-                    '-fps_mode', 'cfr'
-                ]
-
-                if "blur" in aspect_lower or "rozm" in aspect_lower or "background" in aspect_lower:
-                    cmd.extend(['-filter_complex', vf_filter])
-                else:
-                    cmd.extend(['-vf', vf_filter])
-
-                quality_str = export_quality.lower()
-                is_auto_source = "auto" in quality_str or "source" in quality_str or "źródł" in quality_str or "dopasuj" in quality_str or "match" in quality_str
-
-                if is_auto_source:
-                    src_bps = self.get_video_bitrate(src_video)
-                    # Add 15% safety headroom so re-encoding maintains visual fidelity without file size bloating
-                    target_bps = max(1_200_000, min(35_000_000, int(src_bps * 1.15)))
-                    b_val = f"{int(target_bps / 1000)}k"
-                    maxrate_val = f"{int(target_bps * 1.5 / 1000)}k"
-                    buf_val = f"{int(target_bps * 2.0 / 1000)}k"
-                    crf_val = '18'
-                    q_val = None
-                elif "max" in quality_str or "master" in quality_str or "14" in quality_str:
-                    crf_val = '14'
-                    q_val = '85'
-                    b_val = '35M'
-                    maxrate_val = '50M'
-                    buf_val = '70M'
-                elif "high" in quality_str or "wysoka" in quality_str or "16" in quality_str or "17" in quality_str:
-                    crf_val = '16'
-                    q_val = '75'
-                    b_val = '20M'
-                    maxrate_val = '28M'
-                    buf_val = '40M'
-                elif "low" in quality_str or "draft" in quality_str or "szkic" in quality_str or "24" in quality_str or "4" in quality_str:
-                    crf_val = '24'
-                    q_val = '42'
-                    b_val = '4M'
-                    maxrate_val = '6M'
-                    buf_val = '8M'
-                else: # Medium / Standard
-                    crf_val = '20'
-                    q_val = '58'
-                    b_val = '10M'
-                    maxrate_val = '15M'
-                    buf_val = '20M'
-
-                if 'libsvtav1' in codec:
-                    if is_auto_source:
-                        rate_control_args = ['-crf', '24', '-preset', '7']
-                    elif "max" in quality_str or "master" in quality_str or "14" in quality_str:
-                        rate_control_args = ['-crf', '18', '-preset', '5']
-                    elif "high" in quality_str or "16" in quality_str:
-                        rate_control_args = ['-crf', '22', '-preset', '6']
-                    elif "low" in quality_str or "draft" in quality_str or "24" in quality_str:
-                        rate_control_args = ['-crf', '34', '-preset', '9']
-                    else:
-                        rate_control_args = ['-crf', '28', '-preset', '7']
-                elif 'prores' in codec:
-                    if "low" in quality_str or "draft" in quality_str:
-                        p_idx = '0'
-                    elif "medium" in quality_str:
-                        p_idx = '1'
-                    elif "max" in quality_str or "master" in quality_str:
-                        p_idx = '3'
-                    else:
-                        p_idx = '2'
-                    rate_control_args = ['-profile:v', p_idx]
-                elif codec == 'libx264' or codec == 'libx265':
-                    rate_control_args = ['-crf', crf_val, '-maxrate', maxrate_val, '-bufsize', buf_val] if is_auto_source else ['-crf', crf_val]
-                elif 'videotoolbox' in codec:
-                    if q_val is not None and not is_auto_source:
-                        rate_control_args = ['-q:v', q_val, '-b:v', b_val, '-maxrate', maxrate_val, '-bufsize', buf_val]
-                    else:
-                        rate_control_args = ['-b:v', b_val, '-maxrate', maxrate_val, '-bufsize', buf_val]
-                elif 'nvenc' in codec or 'qsv' in codec:
-                    if not is_auto_source and q_val is not None:
-                        rate_control_args = ['-cq', crf_val, '-b:v', b_val, '-maxrate', maxrate_val, '-bufsize', buf_val]
-                    else:
-                        rate_control_args = ['-b:v', b_val, '-maxrate', maxrate_val, '-bufsize', buf_val]
-                elif 'amf' in codec:
-                    # AMD Advanced Media Framework (VCN ASIC encoder)
-                    amf_quality = "speed" if ("draft" in quality_str or "low" in quality_str) else "quality"
-                    rate_control_args = ['-quality', amf_quality, '-b:v', b_val, '-maxrate', maxrate_val, '-bufsize', buf_val]
-                else:
-                    rate_control_args = ['-b:v', b_val, '-maxrate', maxrate_val, '-bufsize', buf_val]
-                is_multi_audio = (audio_track_index in (-1, "-1", "all", "multi", "both"))
-                audio_map_args = ['-map', '0:a?'] if is_multi_audio else ['-map', f'0:a:{audio_track_index}?']
-
-                pix_fmt_val = 'yuv422p10le' if 'prores' in codec.lower() else 'yuv420p'
-
-                clean_extra_args = []
-                skip_next = False
-                for arg in extra_args:
-                    if skip_next:
-                        skip_next = False
-                        continue
-                    if chunk_ext == "mkv" and arg == "-tag:v":
-                        skip_next = True
-                        continue
-                    clean_extra_args.append(arg)
-
-                # Audio filter chain with EBU R128 loudness normalization option
-                audio_filter_chain = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,aresample=async=1"
-                if audio_normalize:
-                    audio_filter_chain += ",loudnorm=I=-16:TP=-1.5:LRA=11"
-                audio_filter_chain += ",apad"
-
-                cmd.extend([
-                    '-map', '0:v:0',
-                ] + audio_map_args + [
-                    '-af', audio_filter_chain,
-                    '-c:v', codec,
-                ] + clean_extra_args + rate_control_args + [
-                    '-g', '24',
-                    '-keyint_min', '24',
-                    '-bf', '0',
-                    '-pix_fmt', pix_fmt_val,
-                    '-c:a', 'aac',
-                    '-b:a', STUDIO_AUDIO_BITRATE,
-                    '-ar', '48000',
-                    '-ac', '2',
-                    '-avoid_negative_ts', 'make_zero',
-                    '-max_muxing_queue_size', '2048',
-                    str(chunk_path)
-                ])
-
-                result = self.run_subprocess(cmd, capture_output=True, text=True)
-                if getattr(self, 'is_cancelled', False):
-                    return i, None
+                result = self.run_subprocess(build(hwaccel_flags), capture_output=True, text=True)
+                self._check_cancelled()
                 if result.returncode != 0 and hwaccel_flags:
-                    # Retry without hwaccel flags if hardware decoding fails for specific container/codecs
-                    cmd_fallback = [
-                        str(self.ffmpeg_path), '-y',
-                        '-hide_banner', '-loglevel', 'error',
-                        '-ss', str(start),
-                        '-accurate_seek',
-                        '-i', str(src_video),
-                        '-t', str(duration),
-                        '-fps_mode', 'cfr'
-                    ]
-                    if "blur" in aspect_lower or "rozm" in aspect_lower or "background" in aspect_lower:
-                        cmd_fallback.extend(['-filter_complex', vf_filter])
-                    else:
-                        cmd_fallback.extend(['-vf', vf_filter])
-                    cmd_fallback.extend(cmd[cmd.index('-af'):])
-                    result = self.run_subprocess(cmd_fallback, capture_output=True, text=True)
+                    # Some codecs cannot be decoded in hardware
+                    result = self.run_subprocess(build([]), capture_output=True, text=True)
+                    self._check_cancelled()
 
+                error = None
+                encoded = re.findall(r"^frame=\s*(\d+)", result.stdout or "", re.MULTILINE)
                 if result.returncode != 0:
-                    logging.error(f"FFmpeg slice failed for segment {i+1}: {result.stderr}")
-                    return i, None
+                    error = (result.stderr or "").strip()[-400:] or f"FFmpeg exited with code {result.returncode}"
+                elif not video_chunk.exists() or (encoded and int(encoded[-1]) == 0):
+                    error = "there is no picture in this part of the file"
 
                 with count_lock:
                     completed_count += 1
-                    render_prog = completed_count / float(total_segments)
-                    if hasattr(self, "log_queue") and self.log_queue:
-                        self.log_queue.put(("progress", render_prog, f"Rendering clips: {completed_count}/{total_segments} ({int(render_prog*100)}%)"))
-                    if completed_count % max(1, total_segments // 10) == 0 or completed_count == total_segments:
-                        logging.info(f"Completed {completed_count}/{total_segments} segments...")
-
-                return i, chunk_path
+                    done = completed_count
+                self.log_queue.put(("progress", 0.95 * done / total_segments, f"Rendering clips: {done}/{total_segments} ({int(100 * done / total_segments)}%)"))
+                if done % max(1, total_segments // 10) == 0 or done == total_segments:
+                    logging.info(f"Completed {done}/{total_segments} segments...")
+                return error or (video_chunk, audio_chunk, clip_start, frames)
 
             encode_start_time = time.time()
             is_hw = any(hw in codec.lower() for hw in ("nvenc", "amf", "qsv", "videotoolbox"))
-            task_type = "render_hardware" if is_hw else "render_software"
-            max_workers = ThreadOptimizer.get_optimal_threads(task_type)
+            max_workers = ThreadOptimizer.get_optimal_threads("render_hardware" if is_hw else "render_software")
             encode_msg = (
                 f"[PERF] Parallel Encode: Launching {max_workers} worker threads "
                 f"(Engine: {codec}, Acceleration: {'Hardware GPU' if is_hw else 'CPU Software'}) "
                 f"for {total_segments} scene chunks (Format: .{target_ext})"
             )
             logging.info(encode_msg)
-            if hasattr(self, "log_queue") and self.log_queue:
-                self.log_queue.put(("log", encode_msg))
+            self.log_queue.put(("log", encode_msg))
 
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                results = list(executor.map(process_segment, enumerate(intervals)))
+                results = list(executor.map(process_segment, enumerate(clips)))
 
-            results.sort(key=lambda x: x[0])
+            chunks = [(clip, res) for clip, res in zip(clips, results) if not isinstance(res, str)]
+            failures = [(i, clip, res) for i, (clip, res) in enumerate(zip(clips, results), start=1) if isinstance(res, str)]
+            for i, (src, start, end, _), error in failures:
+                logging.error(f"Clip {i} ({src.name}, {start:.2f}s-{end:.2f}s) could not be rendered: {error}")
+            if not chunks:
+                raise RuntimeError(f"None of the {total_segments} clip(s) could be rendered. {failures[0][2]}")
+            if failures:
+                self.log_queue.put(("log", f"[WARNING] {len(failures)} of {total_segments} clip(s) could not be rendered and were left out: "
+                                    + ", ".join(f"#{i}" for i, _, _ in failures[:20])))
 
-            chunk_paths = [cp for _, cp in results if cp and cp.exists()]
-            write_concat_list(chunk_paths, concat_list_path)
+            # Joining: picture is copied with recomputed frame times, sound is compressed once from the exact samples
+            total_frames = sum(res[3] for _, res in chunks)
+            join_seconds = float(total_frames / fps)
+            video_list, audio_list = temp_dir / "video_list.txt", temp_dir / "audio_list.txt"
+            write_concat_list([res[0] for _, res in chunks], video_list)
+            write_concat_list([res[1] for _, res in chunks], audio_list)
+            joined = temp_dir / f"joined.{target_ext}"
+            tag_args = ['-tag:v', 'hvc1'] if 'hevc' in codec.lower() or '265' in codec else []
+            container_args = (tag_args + ['-movflags', '+faststart']) if target_ext in ('mp4', 'mov', 'm4v') else []
+            sound_args = ['-c:a', 'aac', '-b:a', STUDIO_AUDIO_BITRATE, '-ar', '48000', '-af', 'asetpts=N/SR/TB']
 
-            logging.info("Concatenating extracted scenes...")
-            concat_cmd = [
-                str(self.ffmpeg_path), '-y',
-                '-hide_banner', '-loglevel', 'error',
-                '-f', 'concat',
-                '-safe', '0',
-                '-i', str(concat_list_path),
-                '-c', 'copy',
-                '-map', '0:v',
-                '-map', '0:a?',
-                '-bsf:a', 'aac_adtstoasc',
-                '-fflags', '+genpts+discardcorrupt'
+            def report_join(line: str) -> None:
+                found = re.match(r"out_time_us=(\d+)", line)
+                if found:
+                    share = min(1.0, int(found.group(1)) / 1e6 / max(0.001, join_seconds))
+                    self.log_queue.put(("progress", 0.95 + 0.05 * share, f"Joining {len(chunks)} clips... ({int(share * 100)}%)"))
+
+            logging.info("Joining extracted scenes...")
+            self.log_queue.put(("progress", 0.95, f"Joining {len(chunks)} clips..."))
+            join_cmd = [
+                str(self.ffmpeg_path), '-y', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1',
+                '-f', 'concat', '-safe', '0', '-i', str(video_list)
             ]
-            if target_ext in ('mp4', 'mov', 'm4v'):
-                concat_cmd.extend(['-movflags', '+faststart'])
-            if 'hevc' in codec.lower() and target_ext in ('mp4', 'mov', 'm4v'):
-                concat_cmd.extend(['-tag:v', 'hvc1'])
-            concat_cmd.append(str(output_path))
-
-            concat_result = self.run_subprocess(concat_cmd, cwd=temp_dir, capture_output=True, text=True)
-            if concat_result.returncode != 0:
-                raise RuntimeError(f"FFmpeg concat failed: {concat_result.stderr}")
+            if audio_tracks:
+                join_cmd += ['-f', 'concat', '-safe', '0', '-i', str(audio_list)]
+            join_cmd += ['-map', '0:v:0', '-c:v', 'copy', '-bsf:v', f"setts=ts=round(N*{fps.denominator}/{fps.numerator}/TB)"]
+            if audio_tracks:
+                join_cmd += ['-map', '1:a'] + sound_args
+                tags = self._probe_source(main_source)["audio"]
+                for out_index, track in enumerate(audio_plan[main_source]):
+                    if track is not None and track < len(tags):
+                        for key, value in tags[track].items():
+                            join_cmd += [f'-metadata:s:a:{out_index}', f'{key}={value}']
+            join_cmd += container_args + [str(joined)]
+            join_result = self.run_subprocess(join_cmd, text=True, on_stdout_line=report_join)
+            self._check_cancelled()
+            if join_result.returncode != 0 or not joined.exists():
+                raise RuntimeError(f"Joining the clips failed: {(join_result.stderr or '').strip()[-600:]}")
+            # The previous version of the file stays intact until the new one is complete
+            try:
+                os.replace(joined, output_path)
+            except OSError:
+                shutil.move(str(joined), str(output_path))
 
             encode_duration = max(0.001, time.time() - encode_start_time)
-            sec_per_chunk = encode_duration / max(1, len(chunk_paths))
-            out_size_mb = (output_path.stat().st_size / (1024 * 1024)) if output_path.exists() else 0.0
-            perf_msg = (
-                f"[PERF] Encoding & Concat complete in {encode_duration:.2f}s "
-                f"({sec_per_chunk:.2f}s/chunk) | Output Size: {out_size_mb:.2f} MB | Codec: {codec}"
-            )
-            summary_msg = f"[SUMMARY] Scenepack Ready: '{output_path.name}' ({out_size_mb:.1f} MB, {len(chunk_paths)} clips, format .{target_ext})"
-            logging.info(perf_msg)
-            logging.info(summary_msg)
-            if hasattr(self, "log_queue") and self.log_queue:
-                self.log_queue.put(("log", perf_msg))
-                self.log_queue.put(("log", summary_msg))
+            out_size_mb = output_path.stat().st_size / (1024 * 1024)
+            for msg in (
+                f"[PERF] Encoding & Concat complete in {encode_duration:.2f}s ({encode_duration / len(chunks):.2f}s/chunk) | Output Size: {out_size_mb:.2f} MB | Codec: {codec}",
+                f"[SUMMARY] Scenepack Ready: '{output_path.name}' ({out_size_mb:.1f} MB, {len(chunks)} clips, {join_seconds:.1f}s, format .{target_ext})"
+            ):
+                logging.info(msg)
+                self.log_queue.put(("log", msg))
 
-            logging.info(f"Successfully saved scenepack to:\n{output_path.name}")
-
-            if export_clips_folder and chunk_paths:
+            if export_clips_folder:
                 clips_dir = output_path.parent / f"{output_path.stem}_clips"
                 clips_dir.mkdir(parents=True, exist_ok=True)
-                for idx, cp in enumerate(chunk_paths):
-                    dest_clip = clips_dir / f"Scene_{idx+1:03d}.{target_ext}"
-                    remux_cmd = [
-                        str(self.ffmpeg_path), '-y',
-                        '-hide_banner', '-loglevel', 'error',
-                        '-i', str(cp),
-                        '-c', 'copy'
-                    ]
-                    if target_ext in ('mp4', 'mov', 'm4v'):
-                        remux_cmd.extend(['-movflags', '+faststart'])
-                    if 'hevc' in codec.lower() and target_ext in ('mp4', 'mov', 'm4v'):
-                        remux_cmd.extend(['-tag:v', 'hvc1'])
-                    remux_cmd.append(str(dest_clip))
-                    self.run_subprocess(remux_cmd, capture_output=True, text=True)
-                logging.info(f"Successfully exported {len(chunk_paths)} individual scene clips to:\n{clips_dir.name}")
-                if hasattr(self, "log_queue") and self.log_queue:
-                    self.log_queue.put(("log", f"Exported individual scene clips folder: {clips_dir.name}"))
+                digits = max(3, len(str(len(chunks))))
 
-            # Export Universal Timeline & Marker Suite for Premiere Pro, DaVinci Resolve, Avid, and YouTube
-            if export_timeline_xml:
-                try:
-                    ref_src = Path(video_path) if video_path else (Path(intervals[0][0]) if intervals and isinstance(intervals[0][0], (str, Path)) else output_path)
-                    xml_fps = float(export_fps) if (export_fps is not None and export_fps > 0) else self._get_video_fps(ref_src)
+                def export_clip(index_and_chunk):
+                    number, (_, (video_chunk, audio_chunk, _, _)) = index_and_chunk
+                    self._check_cancelled()
+                    cmd = [str(self.ffmpeg_path), '-y', '-hide_banner', '-loglevel', 'error', '-i', str(video_chunk)]
+                    cmd += ['-i', str(audio_chunk), '-map', '0:v:0', '-map', '1:a'] if audio_tracks else ['-map', '0:v:0']
+                    cmd += ['-c:v', 'copy'] + (sound_args if audio_tracks else []) + container_args
+                    cmd.append(str(clips_dir / f"Scene_{number:0{digits}d}.{target_ext}"))
+                    return self.run_subprocess(cmd, capture_output=True, text=True).returncode == 0
 
-                    # 1. Final Cut Pro XML (Premiere Pro, DaVinci Resolve, FCP)
-                    xml_path = output_path.with_suffix(".xml")
-                    generate_premiere_xml(
-                        video_path=ref_src,
-                        intervals=intervals,
-                        output_xml_path=xml_path,
-                        fps=xml_fps,
-                        sequence_name=output_path.stem
-                    )
+                self.log_queue.put(("progress", 1.0, "Exporting individual clips..."))
+                with ThreadPoolExecutor(max_workers=ThreadOptimizer.get_optimal_threads("io_bound")) as executor:
+                    saved = sum(executor.map(export_clip, enumerate(chunks, start=1)))
+                self._check_cancelled()
+                msg = f"Exported {saved} of {len(chunks)} individual scene clips to: {clips_dir.name}"
+                logging.info(msg)
+                self.log_queue.put(("log", msg))
 
-                    # 2. CMX 3600 EDL (Universal NLEs: DaVinci, Premiere, Vegas, Avid)
-                    edl_path = output_path.with_suffix(".edl")
-                    generate_edl(
-                        video_path=ref_src,
-                        intervals=intervals,
-                        output_edl_path=edl_path,
-                        fps=xml_fps,
-                        sequence_name=output_path.stem
-                    )
-
-                    # 3. CSV Timeline Markers (Premiere Pro & DaVinci Resolve marker import)
-                    csv_path = output_path.parent / f"{output_path.stem}_markers.csv"
-                    generate_csv_markers(
-                        video_path=ref_src,
-                        intervals=intervals,
-                        output_csv_path=csv_path,
-                        fps=xml_fps,
-                        sequence_name=output_path.stem
-                    )
-
-                    # 4. YouTube & Player Chapter Timestamps
-                    chap_path = output_path.parent / f"{output_path.stem}_chapters.txt"
-                    generate_chapters_txt(
-                        video_path=ref_src,
-                        intervals=intervals,
-                        output_txt_path=chap_path
-                    )
-
-                    logging.info(f"Exported Timeline Suite: XML ({xml_path.name}), EDL ({edl_path.name}), Markers ({csv_path.name}), Chapters ({chap_path.name})")
-                    if hasattr(self, "log_queue") and self.log_queue:
-                        self.log_queue.put(("log", f"Exported Universal Editing Suite: XML, EDL, CSV Markers & Chapters for '{output_path.stem}'"))
-                except Exception as e:
-                    logging.warning(f"Failed to generate timeline suite: {e}")
-
-            # Export Scenepack Spec & Compatibility Report ({stem}_info.txt)
-            try:
-                info_path = output_path.parent / f"{output_path.stem}_info.txt"
-                raw_intervals = [(float(it[1] if len(it) >= 4 else it[0]), float(it[2] if len(it) >= 4 else it[1])) for it in intervals]
-                ref_src = Path(video_path) if video_path else (Path(intervals[0][0]) if intervals and isinstance(intervals[0][0], (str, Path)) else output_path)
-                info_fps = self._get_video_fps(ref_src)
-                detected_crop = self._letterbox_crop_cache.get(str(ref_src), "None") if hasattr(self, "_letterbox_crop_cache") else "None"
-                generate_scenepack_spec_report(
-                    output_path=info_path,
-                    video_path=ref_src,
-                    intervals=raw_intervals,
-                    fps=info_fps,
-                    audio_bitrate=STUDIO_AUDIO_BITRATE,
-                    crop_info=detected_crop,
-                    video_codec=codec,
-                    container_format=target_ext
-                )
-                logging.info(f"Generated Scenepack Spec Report: {info_path.name}")
-                if hasattr(self, "log_queue") and self.log_queue:
-                    self.log_queue.put(("log", f"Generated Scenepack Compatibility Spec: {info_path.name}"))
-            except Exception as e:
-                logging.warning(f"Failed to generate spec info report: {e}")
-
+            self._write_companion_files(
+                output_path, [(clip[0], res[2], float(res[2] + res[3] / fps)) for clip, res in chunks],
+                source_fps=float(source_fps[main_source]), output_fps=float(fps), codec=codec, timelines=export_timeline_xml,
+                has_audio=audio_tracks > 0, crop=self._letterbox_crop_cache.get(str(main_source)) if auto_crop_black_bars else None,
+                main_source=main_source
+            )
+            self.log_queue.put(("progress", 1.0, "Render complete"))
+            return output_path
         finally:
             logging.info("Cleaning up temporary chunk files...")
             shutil.rmtree(temp_dir, ignore_errors=True)
             gc.collect()
+
+    def extract_thumbnails(self, clips: List[Any], size: Tuple[int, int] = (160, 90),
+                           on_thumbnail: Optional[Callable[[int, Any], None]] = None) -> List[Any]:
+        """
+        Grabs one small PIL picture from the middle of every (source, start, end, ...) clip, None where that fails.
+        The middle shows the detected character; the first frame is only lead-in padding.
+        """
+        thumbnails: List[Any] = []
+        cap, open_source = None, None
+        try:
+            for index, (source, start, end) in enumerate(iter_clips(clips, "")):
+                self._check_cancelled()
+                picture = None
+                try:
+                    if source != open_source:
+                        if cap is not None:
+                            cap.release()
+                        cap, open_source = cv2.VideoCapture(str(source)), source
+                    cap.set(cv2.CAP_PROP_POS_MSEC, (start + end) / 2.0 * 1000.0)
+                    ok, frame = cap.read() if cap.isOpened() else (False, None)
+                    if ok and frame is not None:
+                        picture = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                        picture.thumbnail(size, Image.Resampling.LANCZOS)
+                except Exception as e:
+                    logging.debug(f"No thumbnail for clip {index + 1}: {e}")
+                thumbnails.append(picture)
+                if on_thumbnail:
+                    on_thumbnail(index, picture)
+        finally:
+            if cap is not None:
+                cap.release()
+        return thumbnails
+
+    def _write_companion_files(self, output_path: Path, rendered: List[Tuple[Path, float, float]], source_fps: float,
+                               output_fps: float, codec: str, timelines: bool, has_audio: bool,
+                               crop: Optional[str], main_source: Path) -> None:
+        """Writes timelines, markers, chapters and the info sheet for exactly the clips that made it into the file."""
+        stem, folder = output_path.stem, output_path.parent
+        intervals = [(src, start, end, 0.5) for src, start, end in rendered]
+        jobs: List[Tuple[str, Callable[[], str]]] = []
+        if timelines:
+            jobs += [
+                ("XML", lambda: generate_premiere_xml(main_source, intervals, folder / f"{stem}.xml", fps=source_fps, sequence_name=stem, has_audio=has_audio)),
+                ("EDL", lambda: generate_edl(main_source, intervals, folder / f"{stem}.edl", fps=source_fps, sequence_name=stem)),
+                ("CSV markers", lambda: generate_csv_markers(main_source, intervals, folder / f"{stem}_markers.csv", fps=output_fps, sequence_name=stem)),
+                ("chapters", lambda: generate_chapters_txt(main_source, intervals, folder / f"{stem}_chapters.txt")),
+            ]
+        jobs.append(("info sheet", lambda: generate_scenepack_spec_report(
+            folder / f"{stem}_info.txt", main_source, [(start, end) for _, start, end in rendered], fps=output_fps,
+            audio_bitrate=STUDIO_AUDIO_BITRATE, crop_info=crop, video_codec=codec, container_format=output_path.suffix.lstrip("."))))
+
+        written = []
+        for name, job in jobs:
+            try:
+                job()
+                written.append(name)
+            except Exception as e:
+                logging.warning(f"Failed to write {name}: {e}")
+                self.log_queue.put(("log", f"[WARNING] Could not write {name}: {e}"))
+        msg = f"Saved next to '{output_path.name}': {', '.join(written)}"
+        logging.info(msg)
+        self.log_queue.put(("log", msg))
 
     def _detect_scene_cuts(self, video_path: Path, threshold: float = 0.3) -> List[float]:
         try:
@@ -4703,32 +4943,83 @@ class ScenePackGenerator:
             mtime = 0.0
 
         cache_key = (resolved_p, float(threshold), mtime)
-        if not hasattr(self, '_scene_cuts_cache'):
-            self._scene_cuts_cache = {}
         if cache_key in self._scene_cuts_cache:
             logging.info(f"[{video_path.name}] Loaded {len(self._scene_cuts_cache[cache_key])} cached scene cut(s).")
             return self._scene_cuts_cache[cache_key]
 
-        cuts = []
+        cuts: List[float] = []
         try:
-            hwaccel_flags = self._get_hwaccel_args()
             cmd = [
                 str(self.ffmpeg_path),
-                '-hide_banner', '-loglevel', 'error'
-            ] + hwaccel_flags + [
+                # showinfo reports the cuts at log level "info"; a quieter level hides every one of them
+                '-hide_banner', '-nostats', '-loglevel', 'info'
+            ] + self._get_hwaccel_args() + [
                 '-i', str(video_path),
-                '-an', '-sn', '-dn',
+                '-map', '0:V:0',
                 '-vf', f"scale=320:-1,select='gt(scene,{threshold})',showinfo",
                 '-f', 'null', '-'
             ]
             result = self.run_subprocess(cmd, capture_output=True, text=True)
-            output = result.stderr
-            pts_times = re.findall(r'pts_time:\s*([\d\.]+)', output)
-            cuts = [float(pt) for pt in pts_times]
+            if result.returncode != 0:
+                self._check_cancelled()
+                logging.warning(f"[{video_path.name}] Shot detection failed, clips will not be aligned to camera cuts: {(result.stderr or '').strip()[-300:]}")
+            cuts = sorted(float(pt) for pt in re.findall(r'pts_time:\s*(\d+(?:\.\d+)?)', result.stderr or ""))
             self._scene_cuts_cache[cache_key] = cuts
+            logging.info(f"[{video_path.name}] Found {len(cuts)} camera cut(s).")
+        except OperationCancelled:
+            raise
         except Exception as e:
             logging.error(f"Scene cut detection failed: {e}")
         return cuts
+
+    @staticmethod
+    def _snap_intervals_to_cuts(intervals: List[Any], scene_cuts: List[float], padding_before: float = 2.0,
+                                padding_after: float = 2.0, silences: Optional[List[Tuple[float, float]]] = None,
+                                max_shift: float = 0.8) -> List[Tuple[float, float, float]]:
+        """
+        Moves clip edges onto the nearest camera cut. An edge may give up padding, but never the detected
+        face behind it, and when `silences` is given it never gives up audible speech either.
+        """
+        def nearest(edge: float, low: float, high: float, allowed: Callable[[float], bool]) -> float:
+            window = scene_cuts[bisect_left(scene_cuts, low):bisect_right(scene_cuts, high)]
+            return min((c for c in window if allowed(c)), key=lambda c: abs(c - edge), default=edge)
+
+        def quiet(a: float, b: float) -> bool:
+            return silences is None or any(s <= a + 0.05 and b - 0.05 <= e for s, e in silences)
+
+        snapped = []
+        for item in intervals:
+            start, end = item[0], item[1]
+            avg_x = item[2] if len(item) > 2 else 0.5
+            trim_start = min(max_shift, padding_before) if start > 0 else 0.0
+            trim_end = min(max_shift, padding_after)
+            new_start = nearest(start, start - max_shift, start + trim_start, lambda c: c <= start or quiet(start, c))
+            new_end = nearest(end, end - trim_end, end + max_shift, lambda c: c >= end or quiet(c, end))
+            # Both edges can land on the same cut of a very short clip; keep such a clip as it was
+            snapped.append((new_start, new_end, avg_x) if new_end - new_start >= min(0.5, end - start) else (start, end, avg_x))
+
+        merged: List[Tuple[float, float, float]] = []
+        for s, e, ax in sorted(snapped, key=lambda x: x[0]):
+            if merged and s <= merged[-1][1]:
+                ps, pe, pax = merged[-1]
+                merged[-1] = (ps, max(pe, e), (pax + ax) / 2.0)
+            else:
+                merged.append((s, e, ax))
+        return merged
+
+    def _save_scan_checkpoint(self, completed: int, total_videos: int, last_file: str, intervals: List[Any], video_path: Path) -> None:
+        """Keeps finished episodes on the internal drive, so an unplugged disk does not cost hours of scanning."""
+        clips = [
+            {"source": str(src), "start": float(s), "end": float(e), "avg_x": float(item[3] if len(item) > 3 else (item[2] if len(item) > 2 else 0.5))}
+            for item, (src, s, e) in zip(intervals, iter_clips(intervals, video_path))
+        ]
+        try:
+            write_json_atomic(self.app_dir / SCAN_CHECKPOINT_NAME, {
+                "completed_index": completed, "total_videos": total_videos,
+                "last_completed_file": last_file, "intervals_count": len(clips), "intervals": clips
+            })
+        except Exception as e:
+            logging.warning(f"Could not save the scan checkpoint: {e}")
 
     def scan_and_prepare(
         self,
@@ -4749,19 +5040,30 @@ class ScenePackGenerator:
         snap_to_shots: bool = True,
         tolerance: Optional[float] = None,
         vad_buffer_ms: Optional[int] = None,
+        audio_track_index: int = 0,
         **kwargs: Any
     ) -> List[Any]:
+        """
+        Finds every scene with the reference character. Returns (start, end, avg_x) for a single video
+        and (source, start, end, avg_x) for several. Raises OperationCancelled after cancel().
+        """
         if vad_buffer_ms is not None:
             vad_buffer = vad_buffer_ms
-        elif "vad_buffer_ms" in kwargs:
-            vad_buffer = kwargs["vad_buffer_ms"]
         if tolerance is not None:
             self.tolerance = tolerance
-        self._check_and_download_ffmpeg()
 
         video_paths = parse_video_paths(video_path)
         if not video_paths:
             raise FileNotFoundError(f"No valid video file(s) provided: {video_path}")
+        missing = [p for p in video_paths if not p.is_file()]
+        if len(missing) == len(video_paths):
+            raise FileNotFoundError(f"Video file not found: {missing[0]}" + (f" (and {len(missing) - 1} more)" if len(missing) > 1 else "") + ". Is the drive connected?")
+        for p in missing:
+            msg = f"Video file not found: {p}, skipping."
+            logging.warning(msg)
+            self.log_queue.put(("log", msg))
+
+        self._check_and_download_ffmpeg()
 
         if isinstance(ref_image_path, (dict, tuple, np.ndarray)):
             ref_data = ref_image_path
@@ -4770,7 +5072,7 @@ class ScenePackGenerator:
         else:
             ref_data = self.load_reference_face(ref_image_path)
 
-        all_intervals = []
+        all_intervals: List[Any] = []
         total_videos = len(video_paths)
         batch_start_time = time.time()
 
@@ -4788,23 +5090,22 @@ class ScenePackGenerator:
             "vad_buffer": vad_buffer,
             "vad_speaker": vad_speaker_enabled,
             "vad_speaker_threshold": vad_speaker_threshold,
-            "snap_cuts": kwargs.get("snap_to_shots", True),
+            "snap_cuts": snap_to_shots,
             "skip_intro": skip_intro,
             "skip_outro": skip_outro,
         }
-        SystemTelemetry.log_system_telemetry(target_path=video_paths[0].parent, session_config=session_cfg, queue=getattr(self, "log_queue", None))
+        SystemTelemetry.log_system_telemetry(target_path=video_paths[0].parent, session_config=session_cfg, queue=self.log_queue)
 
         for idx, v_path in enumerate(video_paths):
-            if not v_path.is_file():
-                logging.warning(f"Video file not found: {v_path}, skipping.")
+            if v_path in missing:
                 continue
+            self._check_cancelled()
 
             if total_videos > 1:
                 msg = f"Scanning input video {idx + 1}/{total_videos}: '{v_path.name}'..."
                 logging.info(msg)
-                if hasattr(self, "log_queue") and self.log_queue:
-                    self.log_queue.put(("log", msg))
-                    self.log_queue.put(("progress", idx / float(total_videos), msg))
+                self.log_queue.put(("log", msg))
+                self.log_queue.put(("progress", idx / float(total_videos), msg))
 
             intervals = self.find_scenes(
                 v_path, ref_data, padding_before, padding_after, max_gap_tolerance, min_scene_duration,
@@ -4818,181 +5119,119 @@ class ScenePackGenerator:
                 logging.warning(f"[{v_path.name}] No character/face occurrences were detected during scanning. Skipping shot boundaries and audio filters.")
                 continue
 
-            scene_cuts = []
+            def _status(text: str) -> None:
+                logging.info(f"[{v_path.name}] {text}")
+                self.log_queue.put(("progress", (idx + 1) / float(total_videos), text))
+
+            scene_cuts: List[float] = []
             if vad_enabled or snap_to_shots:
-                logging.info(f"[{v_path.name}] Detecting shot boundaries for scene snapping...")
+                _status("Finding camera cuts...")
                 scene_cuts = self._detect_scene_cuts(v_path)
 
+            silences: Optional[List[Tuple[float, float]]] = None
             if vad_enabled:
-                logging.info(f"[{v_path.name}] VAD Protection Enabled. Running FFmpeg silence detection...")
-                silences = self._detect_silences(v_path, vad_buffer)
+                _status("Finding pauses in the dialogue...")
+                silences = self._detect_silences(v_path, vad_buffer, audio_track_index)
                 if silences:
-                    logging.info(f"[{v_path.name}] Detected {len(silences)} silence intervals. Snapping boundaries...")
-                    refined_intervals = []
-                    for item in intervals:
-                        start, end = item[0], item[1]
-                        avg_x = item[2] if len(item) > 2 else 0.5
-                        new_start, new_end = start, end
-
-                        # Forward boundary: Max extension capped at 2.5s and strictly bounded by the nearest scene cut
-                        subsequent_cuts = [c for c in scene_cuts if c > end]
-                        nearest_cut_end = subsequent_cuts[0] if subsequent_cuts else (end + 2.5)
-                        max_allowed_end = min(end + 2.5, nearest_cut_end)
-
-                        if not any(s <= end <= e for s, e in silences):
-                            next_silences = [s for s, e in silences if s >= end]
-                            if next_silences:
-                                candidate_end = next_silences[0]
-                                if candidate_end <= max_allowed_end:
-                                    is_speaking = self._check_lip_movement(v_path, end - 0.2, ref_data)
-                                    if is_speaking:
-                                        logging.info(f"Lip-Sync: Extending {end:.2f}s to {candidate_end:.2f}s.")
-                                        new_end = candidate_end
-                                elif subsequent_cuts and abs(subsequent_cuts[0] - end) <= 0.8:
-                                    new_end = subsequent_cuts[0]
-
-                        # Backward boundary: Max pullback capped at 2.5s and strictly bounded by the prior scene cut
-                        prior_cuts = [c for c in scene_cuts if c < start]
-                        nearest_cut_start = prior_cuts[-1] if prior_cuts else 0.0
-                        min_allowed_start = max(0.0, start - 2.5, nearest_cut_start)
-
-                        if not any(s <= start <= e for s, e in silences):
-                            prev_silences = [e for s, e in silences if e <= start]
-                            if prev_silences:
-                                candidate_start = prev_silences[-1]
-                                if candidate_start >= min_allowed_start:
-                                    is_speaking_start = self._check_lip_movement(v_path, start, ref_data)
-                                    if is_speaking_start:
-                                        logging.info(f"Lip-Sync: Pulling {start:.2f}s back to {candidate_start:.2f}s.")
-                                        new_start = candidate_start
-                                elif prior_cuts and abs(start - prior_cuts[-1]) <= 0.8:
-                                    new_start = prior_cuts[-1]
-
-                        refined_intervals.append((max(0.0, new_start), new_end, avg_x))
-
-                    final_intervals: List[Tuple[float, float, float]] = []
-                    for s, e, avg_x in refined_intervals:
-                        if not final_intervals:
-                            final_intervals.append((s, e, avg_x))
-                        else:
-                            prev_s, prev_e, prev_avg_x = final_intervals[-1]
-                            if s <= prev_e:
-                                final_intervals[-1] = (prev_s, max(prev_e, e), (prev_avg_x + avg_x) / 2.0)
-                            else:
-                                final_intervals.append((s, e, avg_x))
-                    intervals = final_intervals
+                    _status("Protecting dialogue at clip edges...")
+                    intervals = self._extend_to_pauses(v_path, intervals, scene_cuts, silences, ref_data)
 
                 if vad_speaker_enabled and len(intervals) > 0:
-                    logging.info(f"[{v_path.name}] Target Speaker Voice Matching Enabled. Enrolling Target Voice Print...")
-                    voice_print = self._build_target_voice_print(v_path, intervals)
-                    if voice_print is not None:
-                        logging.info(f"[{v_path.name}] Target Voice Enrolled. Verifying speakers across {len(intervals)} clips...")
-                        verified_intervals = []
-                        for item in intervals:
-                            s, e = item[0], item[1]
-                            avg_x = item[2] if len(item) > 2 else 0.5
-                            dur = e - s
-                            if dur < 0.2:
-                                continue
-                            test_s = s + (dur / 2) - min(1.0, dur / 2)
-                            test_e = test_s + min(2.0, dur)
-                            emb = self._extract_audio_embedding(v_path, test_s, test_e)
-                            if emb is not None:
-                                norm_vp = np.linalg.norm(voice_print)
-                                norm_emb = np.linalg.norm(emb)
-                                sim = 0.0
-                                if norm_vp > 0 and norm_emb > 0:
-                                    sim = np.dot(voice_print, emb) / (norm_vp * norm_emb)
-
-                                if sim >= vad_speaker_threshold:
-                                    logging.info(f"Clip [{s:.2f}-{e:.2f}] Verified (Similarity: {sim:.3f} >= {vad_speaker_threshold})")
-                                    verified_intervals.append((s, e, avg_x))
-                                else:
-                                    logging.warning(f"Clip [{s:.2f}-{e:.2f}] Discarded! Background/Narrator detected (Similarity: {sim:.3f} < {vad_speaker_threshold})")
-                            else:
-                                verified_intervals.append((s, e, avg_x))
-
-                        if len(verified_intervals) == 0 and len(intervals) > 0:
-                            logging.warning(
-                                f"[{v_path.name}] Speaker voice verification filtered out all {len(intervals)} clips "
-                                f"using threshold {vad_speaker_threshold:.2f}. Retaining visual face detections to avoid dropping valid scenes."
-                            )
-                        else:
-                            intervals = verified_intervals
-                    else:
-                        logging.warning(f"[{v_path.name}] Failed to build Target Voice Print. Skipping speaker verification.")
+                    _status("Checking speaker voices...")
+                    intervals = self._verify_speaker(v_path, intervals, vad_speaker_threshold, audio_track_index)
 
             if snap_to_shots and scene_cuts:
-                snapped_intervals = []
-                for item in intervals:
-                    start, end = item[0], item[1]
-                    avg_x = item[2] if len(item) > 2 else 0.5
-                    new_start, new_end = start, end
-                    nearest_start_cut = next((c for c in scene_cuts if abs(c - start) <= 0.8), None)
-                    if nearest_start_cut is not None:
-                        new_start = nearest_start_cut
-
-                    nearest_end_cut = next((c for c in scene_cuts if abs(c - end) <= 0.8), None)
-                    if nearest_end_cut is not None:
-                        new_end = nearest_end_cut
-
-                    if new_end > new_start + 0.1:
-                        snapped_intervals.append((new_start, new_end, avg_x))
-
-                # Merge any overlapping intervals resulting from cut snapping
-                merged_snapped: List[Tuple[float, float, float]] = []
-                for s, e, ax in sorted(snapped_intervals, key=lambda x: x[0]):
-                    if not merged_snapped:
-                        merged_snapped.append((s, e, ax))
-                    else:
-                        ps, pe, pax = merged_snapped[-1]
-                        if s <= pe:
-                            merged_snapped[-1] = (ps, max(pe, e), (pax + ax) / 2.0)
-                        else:
-                            merged_snapped.append((s, e, ax))
-                intervals = merged_snapped
+                intervals = self._snap_intervals_to_cuts(intervals, scene_cuts, padding_before, padding_after, silences)
 
             for item in intervals:
-                start, end = item[0], item[1]
                 avg_x = item[2] if len(item) > 2 else 0.5
-                if total_videos > 1:
-                    all_intervals.append((str(v_path), start, end, avg_x))
-                else:
-                    all_intervals.append((start, end, avg_x))
+                clip = (item[0], item[1], avg_x)
+                all_intervals.append((str(v_path), *clip) if total_videos > 1 else clip)
 
-            # Resilient checkpointing: Save progress to internal drive after every episode
-            try:
-                ckpt_dir = Path.home() / "Library" / "Application Support" / "Focus"
-                ckpt_dir.mkdir(parents=True, exist_ok=True)
-                ckpt_path = ckpt_dir / "last_scan_checkpoint.json"
-                with open(ckpt_path, "w", encoding="utf-8") as ckpt_f:
-                    json.dump({
-                        "completed_index": idx + 1,
-                        "total_videos": total_videos,
-                        "last_completed_file": v_path.name,
-                        "intervals_count": len(all_intervals),
-                        "intervals": [
-                            {
-                                "source": it[0] if total_videos > 1 else str(v_path),
-                                "start": it[1] if total_videos > 1 else it[0],
-                                "end": it[2] if total_videos > 1 else it[1],
-                                "avg_x": it[3] if len(it) > 3 else (it[2] if len(it) > 2 else 0.5)
-                            }
-                            for it in all_intervals
-                        ]
-                    }, ckpt_f)
-            except Exception as e:
-                logging.debug(f"Incremental checkpoint error: {e}")
+            self._save_scan_checkpoint(idx + 1, total_videos, v_path.name, all_intervals, v_path)
 
+        self._check_cancelled()
         if not all_intervals:
             raise ValueError("Target face was not detected in any of the input videos. Ensure your reference image clearly shows the target face, or try lowering detection strictness.")
 
         return all_intervals
 
+    def _extend_to_pauses(self, v_path: Path, intervals: List[Any], scene_cuts: List[float],
+                          silences: List[Tuple[float, float]], ref_data: Any) -> List[Tuple[float, float, float]]:
+        """Stretches clip edges to the nearest pause in speech: at most 2.5 s and never across a camera cut."""
+        refined = []
+        for item in intervals:
+            self._check_cancelled()
+            start, end = item[0], item[1]
+            avg_x = item[2] if len(item) > 2 else 0.5
+            new_start, new_end = start, end
+
+            next_cut = scene_cuts[bisect_right(scene_cuts, end):][:1]
+            if not any(s <= end <= e for s, e in silences):
+                pause = next((s for s, _ in silences if s >= end), None)
+                if pause is not None and pause <= min([end + 2.5] + next_cut):
+                    if self._check_lip_movement(v_path, end - 0.2, ref_data):
+                        logging.info(f"Lip-Sync: Extending {end:.2f}s to {pause:.2f}s.")
+                        new_end = pause
+                elif next_cut and next_cut[0] - end <= 0.8:
+                    new_end = next_cut[0]
+
+            previous_cut = scene_cuts[:bisect_left(scene_cuts, start)][-1:]
+            if not any(s <= start <= e for s, e in silences):
+                pause = next((e for _, e in reversed(silences) if e <= start), None)
+                if pause is not None and pause >= max([0.0, start - 2.5] + previous_cut):
+                    if self._check_lip_movement(v_path, start, ref_data):
+                        logging.info(f"Lip-Sync: Pulling {start:.2f}s back to {pause:.2f}s.")
+                        new_start = pause
+                elif previous_cut and start - previous_cut[0] <= 0.8:
+                    new_start = previous_cut[0]
+
+            new_start = max(0.0, new_start)
+            if refined and new_start <= refined[-1][1]:
+                ps, pe, pax = refined[-1]
+                refined[-1] = (ps, max(pe, new_end), (pax + avg_x) / 2.0)
+            else:
+                refined.append((new_start, new_end, avg_x))
+        return refined
+
+    def _verify_speaker(self, v_path: Path, intervals: List[Any], threshold: float, audio_track_index: int = 0) -> List[Any]:
+        """Drops clips whose voice does not resemble the character's. Keeps everything if nothing would be left."""
+        voice_print = self._build_target_voice_print(v_path, intervals, audio_track_index)
+        if voice_print is None:
+            logging.warning(f"[{v_path.name}] Failed to build Target Voice Print. Skipping speaker verification.")
+            return intervals
+
+        verified = []
+        for item in intervals:
+            self._check_cancelled()
+            s, e = item[0], item[1]
+            dur = e - s
+            if dur < 0.2:
+                continue
+            test_s = s + (dur / 2) - min(1.0, dur / 2)
+            emb = self._extract_audio_embedding(v_path, test_s, test_s + min(2.0, dur), audio_track_index)
+            if emb is None:
+                verified.append(item)
+                continue
+            norms = np.linalg.norm(voice_print) * np.linalg.norm(emb)
+            sim = float(np.dot(voice_print, emb) / norms) if norms > 0 else 0.0
+            if sim >= threshold:
+                verified.append(item)
+            else:
+                logging.warning(f"Clip [{s:.2f}-{e:.2f}] Discarded! Background/Narrator detected (Similarity: {sim:.3f} < {threshold})")
+
+        if not verified:
+            logging.warning(
+                f"[{v_path.name}] Speaker voice verification filtered out all {len(intervals)} clips "
+                f"using threshold {threshold:.2f}. Retaining visual face detections to avoid dropping valid scenes."
+            )
+            return intervals
+        return verified
+
     def generate(
         self,
-        video_path: Path,
-        ref_image_path: Path,
+        video_path: Any,
+        ref_image_path: Any,
         output_path: Path,
         padding_before: float = 2.0,
         padding_after: float = 2.0,
@@ -5021,15 +5260,10 @@ class ScenePackGenerator:
         deinterlace: bool = False,
         export_fps: Optional[float] = None,
         **kwargs: Any
-    ):
+    ) -> Optional[Path]:
         """
-        Main pipeline method to generate a scenepack (CLI compatibility wrapper).
+        Main pipeline method: scan, then render. Returns the finished file, or None when the character was not found.
         """
-        if vad_buffer_ms is not None:
-            vad_buffer = vad_buffer_ms
-        if tolerance is not None:
-            self.tolerance = tolerance
-
         try:
             intervals = self.scan_and_prepare(
                 video_path=video_path,
@@ -5040,6 +5274,7 @@ class ScenePackGenerator:
                 min_scene_duration=min_scene_duration,
                 vad_enabled=vad_enabled,
                 vad_buffer=vad_buffer,
+                vad_buffer_ms=vad_buffer_ms,
                 vad_speaker_enabled=vad_speaker_enabled,
                 vad_speaker_threshold=vad_speaker_threshold,
                 skip_intro=skip_intro,
@@ -5047,22 +5282,16 @@ class ScenePackGenerator:
                 intro_mode=intro_mode,
                 intro_duration=intro_duration,
                 snap_to_shots=snap_to_shots,
-                tolerance=tolerance
+                tolerance=tolerance,
+                audio_track_index=audio_track_index
             )
         except ValueError as e:
             logging.warning(str(e))
-            if getattr(self, "log_queue", None):
-                self.log_queue.put(("log", str(e)))
-            return
+            self.log_queue.put(("log", str(e)))
+            return None
 
-        if not intervals:
-            logging.warning("Target face was not detected in the video. Aborting.")
-            if getattr(self, "log_queue", None):
-                self.log_queue.put(("log", "Target face was not detected in the video. Aborting."))
-            return
-
-        self.extract_and_concat(
-            video_path=video_path,
+        return self.extract_and_concat(
+            video_path=next(p for p in parse_video_paths(video_path) if p.is_file()),
             intervals=intervals,
             output_path=output_path,
             aspect_ratio=aspect_ratio,

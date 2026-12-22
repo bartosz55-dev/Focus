@@ -115,13 +115,16 @@ public struct QuickPresetsBar: View {
                     .keyboardShortcut(.cancelAction)
 
                     Button("Save") {
-                        if !newPresetName.trimmingCharacters(in: .whitespaces).isEmpty {
-                            PresetManager.savePreset(name: newPresetName.trimmingCharacters(in: .whitespaces), settings: appState.settings)
+                        let name = newPresetName.trimmingCharacters(in: .whitespaces)
+                        guard !name.isEmpty else { return }
+                        if PresetManager.savePreset(name: name, settings: appState.settings) {
                             appState.refreshPresets()
-                            selectedPreset = newPresetName
-                            appState.showToast("Preset '\(newPresetName)' saved!", icon: "square.and.arrow.down")
-                            showSaveSheet = false
+                            selectedPreset = name
+                            appState.showToast("Preset '\(name)' saved!", icon: "square.and.arrow.down")
+                        } else {
+                            appState.showToast("Preset '\(name)' could not be saved.", icon: "xmark.octagon")
                         }
+                        showSaveSheet = false
                     }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)

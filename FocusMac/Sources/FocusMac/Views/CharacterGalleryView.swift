@@ -24,12 +24,25 @@ public struct CharacterGalleryView: View {
                     HStack(spacing: 4) {
                         LiquidGlassButton(
                             icon: "person.2.crop.square.stack",
-                            title: appState.isProcessing ? "Scanning..." : "Pre-Scan Characters",
+                            title: "Pre-Scan Characters",
                             tooltip: "Discover and cluster all character faces",
                             isActive: false,
                             accentColor: appState.accentColor
                         ) {
-                            startGalleryScan()
+                            appState.startGalleryScan()
+                        }
+                        .disabled(appState.isProcessing)
+
+                        if appState.isProcessing {
+                            LiquidGlassButton(
+                                icon: "stop.circle",
+                                title: appState.localized("cancel_button"),
+                                tooltip: appState.localized("cancel_button"),
+                                isActive: false,
+                                accentColor: appState.accentColor
+                            ) {
+                                appState.cancel()
+                            }
                         }
 
                         if !appState.galleryProfiles.isEmpty {
@@ -49,6 +62,18 @@ public struct CharacterGalleryView: View {
                 }
             }
             .padding(.horizontal, 4)
+
+            if appState.isProcessing {
+                VStack(alignment: .leading, spacing: 5) {
+                    ProgressView(value: min(1, max(0, appState.progressValue)))
+                        .tint(appState.accentColor)
+                    Text(appState.processingStatus)
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 4)
+            }
 
             if appState.galleryProfiles.isEmpty {
                 VStack(spacing: 12) {
@@ -82,48 +107,6 @@ public struct CharacterGalleryView: View {
             }
         }
         .padding(16)
-    }
-
-    private func startGalleryScan() {
-        guard let video = appState.selectedVideoURLs.first else { return }
-        appState.isProcessing = true
-        appState.progressValue = 0.0
-        appState.processingStatus = "Scanning video for characters..."
-        appState.galleryProfiles.removeAll()
-
-        let args = [
-            "-v", video.path,
-            "--mode", appState.mode.rawValue,
-            "--gallery-scan"
-        ]
-
-        Task {
-            do {
-                try await ProcessBridge.shared.run(arguments: args) { event in
-                    Task { @MainActor in
-                        switch event {
-                        case .galleryProgress(let val, let status):
-                            self.appState.progressValue = val
-                            self.appState.processingStatus = status
-                        case .galleryResults(let profiles):
-                            self.appState.galleryProfiles = profiles
-                            self.appState.isProcessing = false
-                            self.appState.showToast("Found \(profiles.count) character profile(s)!", icon: "person.2.fill")
-                        case .galleryStatus(let status):
-                            self.appState.processingStatus = status
-                        case .error(let err):
-                            self.appState.isProcessing = false
-                            self.appState.showToast("Gallery scan failed: \(err)", icon: "xmark.octagon")
-                        default:
-                            break
-                        }
-                    }
-                }
-            } catch {
-                self.appState.isProcessing = false
-                self.appState.showToast("Scan failed: \(error.localizedDescription)", icon: "xmark.octagon")
-            }
-        }
     }
 }
 

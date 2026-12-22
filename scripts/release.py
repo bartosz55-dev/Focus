@@ -33,30 +33,15 @@ def update_python_versions(ver: str):
             print(f"  ✓ Updated {p.name} -> {v_ver}")
 
 def update_swift_versions(ver: str, build: str):
-    # FocusMacApp.swift
-    p_app = ROOT_DIR / "FocusMac/Sources/FocusMac/App/FocusMacApp.swift"
-    if p_app.exists():
-        t = p_app.read_text(encoding="utf-8")
-        t = re.sub(r'version:\s*"[^"]+"', f'version: "{ver}"', t)
-        t = re.sub(r'build:\s*"[^"]+"', f'build: "{build}"', t)
-        p_app.write_text(t, encoding="utf-8")
-        print(f"  ✓ Updated FocusMacApp.swift -> {ver} ({build})")
-
-    # SidebarView.swift
-    p_side = ROOT_DIR / "FocusMac/Sources/FocusMac/Views/SidebarView.swift"
-    if p_side.exists():
-        t = p_side.read_text(encoding="utf-8")
-        t = re.sub(r'v[0-9.]+\s*\(macOS Native\)', f'v{ver} (macOS Native)', t)
-        p_side.write_text(t, encoding="utf-8")
-        print(f"  ✓ Updated SidebarView.swift -> v{ver} (macOS Native)")
-
-    # AboutAppView.swift
-    p_about = ROOT_DIR / "FocusMac/Sources/FocusMac/Views/AboutAppView.swift"
-    if p_about.exists():
-        t = p_about.read_text(encoding="utf-8")
-        t = re.sub(r'Version\s+[0-9.]+\s*\(Build\s+[0-9]+\)', f'Version {ver} (Build {build})', t)
-        p_about.write_text(t, encoding="utf-8")
-        print(f"  ✓ Updated AboutAppView.swift -> Version {ver} (Build {build})")
+    # AppState.swift holds the only copy of the version; every view reads it from there
+    p_state = ROOT_DIR / "FocusMac/Sources/FocusMac/Models/AppState.swift"
+    t = p_state.read_text(encoding="utf-8")
+    for name, value in (("appVersion", f"v{ver}"), ("appVersionShort", ver), ("appBuild", build)):
+        t, count = re.subn(rf'(static let {name}: String = )"[^"]+"', rf'\g<1>"{value}"', t)
+        if count != 1:
+            sys.exit(f"  ! Could not find {name} in {p_state.name}. Nothing else was changed.")
+    p_state.write_text(t, encoding="utf-8")
+    print(f"  ✓ Updated AppState.swift -> v{ver} (Build {build})")
 
     # build_mac.sh
     p_sh = ROOT_DIR / "FocusMac/build_mac.sh"
@@ -95,9 +80,9 @@ def main():
     ver = sys.argv[1].lstrip("v")
     build = sys.argv[2] if len(sys.argv) > 2 else ver.replace(".", "")
 
-    print(f"==================================================")
+    print("==================================================")
     print(f" Starting Automated Release Workflow for v{ver} (Build {build})")
-    print(f"==================================================")
+    print("==================================================")
 
     print("\n1. Updating Python versions...")
     update_python_versions(ver)
@@ -110,8 +95,8 @@ def main():
 
     print("\n==================================================")
     print(f" Release v{ver} prepared & installed successfully!")
-    print(f" Don't forget to add changelog entries and git commit!")
-    print(f"==================================================")
+    print(" Don't forget to add changelog entries and git commit!")
+    print("==================================================")
 
 if __name__ == "__main__":
     main()

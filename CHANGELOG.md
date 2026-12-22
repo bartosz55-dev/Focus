@@ -2,9 +2,24 @@
 
 All notable changes, milestones, and release notes for **Focus AI Scenepack Generator** across all platform editions are documented below.
 
-**Engineered by Bartosz5500** • [GitHub Repository](https://github.com/Bartosz5500/Focus)
+**Engineered by Bartosz5500** • [GitHub Repository](https://github.com/bartosz55-dev/Focus)
 
 ---
+
+## v2.4.4 (2026-12-22) - Reliability release: crashes, cancelling, sync and export accuracy
+
+* Native macOS app: opening the changelog or a clip preview no longer closes the app, and MKV clips can be previewed.
+* Cancel now stops FFmpeg at once and removes temporary files. The Qt window has its own Cancel button, and a job cancelled while it is still starting no longer runs in the background.
+* Exporting onto the source video is refused. Before, it overwrote the source.
+* Joined clips keep picture and sound in sync over the whole scenepack, with no gaps at the joins. Sources with different sizes, frame rates or no sound can be mixed.
+* Snap to cuts works again: camera cuts were not detected at all. Recordings with a variable frame rate are cut at the right times.
+* Opening and ending detection reads chapter names properly and no longer removes the first 90 seconds when no opening is found in a short video.
+* EDL, Premiere XML, marker and chapter files use exact frames, one reel per source and linked stereo sound.
+* Character gallery: portraits work as a reference in live action mode, and the native app can scan the gallery.
+* HDR sources are tone mapped to SDR, and black bars are removed only when they are on both sides.
+* Qt window: separate scenepacks per episode, TikTok and YouTube presets, decimal commas and thumbnails of loaded scans work. Russian and Ukrainian were removed from the language list because they had no translations.
+* Native macOS app: added loudness normalization, deinterlacing and black bar switches. Settings are remembered, and closing the window quits the app after asking if a job is running.
+* The remote agent requires an access token in the X-Focus-Token header. It is printed when the agent starts.
 
 ## v2.4.3 (2026-10-30) - Universal NLE timeline suite, EBU R128 loudness normalization, and camera cut snapping
 

@@ -3,9 +3,15 @@
 Focus Remote Agent for Windows — Remote Desktop & Automation Bridge for Antigravity AI.
 Allows the AI assistant to capture screen frames, click buttons, type input, inspect logs,
 and remotely test all UI combinations on Windows over the local network (LAN).
+
+The agent can run any command on this computer, so every request needs the access token printed at
+startup:  curl -H "X-Focus-Token: <token>" http://<ip>:8765/screenshot
+Set FOCUS_AGENT_TOKEN to choose the token yourself. Requests coming from web pages are refused.
 """
 
+import hmac
 import os
+import secrets
 import sys
 import json
 import time
@@ -22,7 +28,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 
 # Ensure Pillow or fallback
 try:
-    from PIL import ImageGrab, Image
+    from PIL import ImageGrab
     HAS_PILLOW = True
 except ImportError:
     HAS_PILLOW = False
@@ -39,7 +45,7 @@ MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_RIGHTDOWN = 0x0008
-MOUSEEVENTF_RIGHTUP = 0x0009
+MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_ABSOLUTE = 0x8000
 
 # Virtual key codes
@@ -196,9 +202,31 @@ def native_type(text: str):
     return True
 
 
+def load_access_token() -> str:
+    """Returns the token from the environment, or one created on first use and kept for later starts."""
+    token = os.environ.get("FOCUS_AGENT_TOKEN", "").strip()
+    if token:
+        return token
+    path = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Focus" / "agent_token.txt"
+    try:
+        token = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        token = ""
+    if not token:
+        token = secrets.token_urlsafe(24)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(token, encoding="utf-8")
+        os.chmod(path, 0o600)
+    return token
+
+
+ACCESS_TOKEN = ""
+
+
 def find_focus_logs() -> str:
     candidates = [
         Path.cwd() / "focus_debug.log",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Focus" / "Logs" / "focus_debug.log",
         Path(os.environ.get("LOCALAPPDATA", "")) / "Focus" / "focus_debug.log",
         Path(os.environ.get("APPDATA", "")) / "Focus" / "focus_debug.log",
         Path.home() / "Library" / "Logs" / "Focus" / "focus_debug.log",
@@ -220,19 +248,22 @@ class RemoteAgentHandler(BaseHTTPRequestHandler):
         body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def do_OPTIONS(self):
-        self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
+    def _is_allowed(self) -> bool:
+        """Checks the token. Browsers always send Origin with cross-site requests; no real client needs one."""
+        given = self.headers.get("X-Focus-Token", "")
+        if ACCESS_TOKEN and hmac.compare_digest(given.encode(), ACCESS_TOKEN.encode()) and not self.headers.get("Origin"):
+            return True
+        logging.warning(f"[SECURITY] Refused {self.command} {self.path} from {self.client_address[0]}")
+        self._send_json({"error": "Missing or wrong X-Focus-Token header"}, 401)
+        return False
 
     def do_GET(self):
+        if not self._is_allowed():
+            return
         if self.path in ("/", "/health", "/status"):
             w, h = get_screen_resolution()
             self._send_json({
@@ -264,7 +295,6 @@ class RemoteAgentHandler(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", "image/jpeg")
                 self.send_header("Content-Length", str(len(jpeg_bytes)))
-                self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 self.wfile.write(jpeg_bytes)
             except Exception as e:
@@ -281,6 +311,8 @@ class RemoteAgentHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         content_length = int(self.headers.get("Content-Length", 0))
         body_bytes = self.rfile.read(content_length) if content_length > 0 else b"{}"
+        if not self._is_allowed():
+            return
         try:
             payload = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
         except Exception:
@@ -353,6 +385,8 @@ def get_local_ip():
 
 
 def main():
+    global ACCESS_TOKEN
+    ACCESS_TOKEN = load_access_token()
     disable_quickedit()
     prevent_windows_sleep()
     port = 8765
@@ -365,7 +399,8 @@ def main():
     print("=================================================================")
     print(f"Status: Agent running on port {port}")
     print(f"Local IP address : http://{local_ip}:{port}")
-    print(f"Any IP address   : http://0.0.0.0:{port}")
+    print(f"Access token     : {ACCESS_TOKEN}")
+    print("                   (send it as the X-Focus-Token header, treat it like a password)")
     print(f"Screen resolution: {get_screen_resolution()[0]}x{get_screen_resolution()[1]}")
     print(f"Pillow Available : {HAS_PILLOW}")
     print("-----------------------------------------------------------------")

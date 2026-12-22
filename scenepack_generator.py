@@ -2,27 +2,28 @@ import argparse
 import json
 import logging
 import os
+import signal
 import sys
-import tempfile
+import threading
+import time
 from pathlib import Path
-from typing import Any, Tuple, List, Optional
-import cv2
-from PIL import Image
+from typing import Any, Tuple, Optional
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 from scenepack_generator_backend import (
     ScenePackGenerator,
-    write_concat_list,
-    APP_VERSION,
+    OperationCancelled,
     PlatformManager,
+    apply_container_extension,
+    make_picture_dir,
     parse_reference_image_paths,
+    parse_video_paths,
     SleepInhibitor,
     SystemTelemetry,
     ThreadOptimizer
 )
-
 CREATE_NO_WINDOW = PlatformManager.get_creation_flags()
 
 
@@ -32,14 +33,16 @@ class JsonStreamQueueProxy:
     directly to stdout as JSON lines for consumption by native frontends (e.g. FocusMac SwiftUI).
     """
     def __init__(self, thumb_dir: Optional[Path] = None):
-        self.thumb_dir = thumb_dir or Path(tempfile.mkdtemp(prefix="focus_thumbs_"))
-        self.thumb_dir.mkdir(parents=True, exist_ok=True)
+        self.thumb_dir = thumb_dir  # made with the first thumbnail; most commands have none
+        self._lock = threading.Lock()
 
     def _emit(self, obj: dict):
         try:
             line = json.dumps(obj, ensure_ascii=False)
-            sys.stdout.write(f"{line}\n")
-            sys.stdout.flush()
+            # Scan and render threads report at the same time; keep their lines whole
+            with self._lock:
+                sys.stdout.write(f"{line}\n")
+                sys.stdout.flush()
         except Exception as e:
             logging.debug(f"JsonStream emit error: {e}")
 
@@ -80,6 +83,8 @@ class JsonStreamQueueProxy:
                 self._emit({"type": "gallery_results", "clusters": item[1]})
             elif tag == "show_review_checklist" and len(item) >= 2:
                 intervals, thumbs = item[1]
+                if self.thumb_dir is None and any(thumb is not None for thumb in thumbs):
+                    self.thumb_dir = make_picture_dir("focus_thumbs_")
                 clips_payload = []
                 for idx, interval in enumerate(intervals):
                     if len(interval) >= 4:
@@ -116,6 +121,38 @@ class JsonStreamQueueProxy:
                 self._emit({"type": "master_concat_complete", "output": str(item[1])})
         except Exception as e:
             logging.debug(f"Error handling tag {tag}: {e}")
+
+
+def install_cancel_handlers(generator: ScenePackGenerator, watch_parent: bool = False) -> dict:
+    """
+    Turns Ctrl+C, a termination request and (optionally) the death of the parent app into an orderly cancel:
+    FFmpeg children are stopped and the temporary folder, often many gigabytes, is removed.
+    """
+    received = {"signal": None}
+
+    def handle(signum, _frame):
+        received["signal"] = signum
+        generator.cancel()
+
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), handle)
+
+    if watch_parent and hasattr(os, "getppid"):
+        parent = os.getppid()
+
+        def watch():
+            while os.getppid() == parent:
+                time.sleep(2)
+            generator.cancel()
+
+        threading.Thread(target=watch, daemon=True).start()
+    return received
+
+
+def default_output_path(first_video: Path, video_count: int, ext: str) -> Path:
+    name = f"{first_video.stem}_scenepack.{ext}" if video_count == 1 else f"{first_video.parent.name or 'Focus'} - Master Scenepack.{ext}"
+    return first_video.parent / name
 
 
 def main():
@@ -157,12 +194,18 @@ def main():
     parser.add_argument("--deinterlace", action="store_true", default=False, help="Apply motion-adaptive bwdif deinterlacing for 1080i/DVD footage.")
     parser.add_argument("--fps", type=float, default=None, help="Conform output framerate (e.g. 23.976, 24, 29.97, 60).")
     parser.add_argument("--prevent-sleep", action="store_true", default=False, help="Inhibit system & display sleep during processing.")
+    parser.add_argument("--gallery-scan", action="store_true", help="Discover the characters in the video and save a portrait of each one.")
     parser.add_argument("--threads", type=int, default=None, help="Number of worker threads (default: None for auto-tuned detection).")
 
     args = parser.parse_args()
 
     if args.threads is not None:
         ThreadOptimizer.set_thread_override(args.threads)
+
+    # Paths and media titles are not limited to the console's code page
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
     # 1. Query Audio Tracks mode
     if args.get_audio_tracks:
@@ -175,215 +218,168 @@ def main():
         print(json.dumps({"type": "audio_tracks", "tracks": out}))
         sys.exit(0)
 
-    if not args.video:
-        parser.print_help()
-        sys.exit(1)
-
-    if not args.intervals_json_file and not args.image:
+    if not args.video or not (args.intervals_json_file or args.image or args.gallery_scan):
         parser.print_help()
         sys.exit(1)
 
     queue = JsonStreamQueueProxy() if args.json_stream else None
     generator = ScenePackGenerator(log_queue=queue, frame_skip=max(1, args.skip_frames), mode=args.mode, tolerance=args.tolerance)
+    received = install_cancel_handlers(generator, watch_parent=args.json_stream)
 
     try:
         if args.prevent_sleep:
             SleepInhibitor.prevent_sleep()
-        video_path = args.video if (";" in args.video or "," in args.video) else Path(args.video).resolve()
-
-        # Telemetry & Session Configuration Diagnostic Banner
-        session_config = {
-            "mode": args.mode,
-            "video_name": Path(args.video).name if args.video else "N/A",
-            "character_name": Path(args.image).name if args.image else ("Review Intervals List" if args.intervals_json_file else "All Faces"),
-            "pad_before": args.pad_before,
-            "pad_after": args.pad_after,
-            "max_gap": args.max_gap,
-            "min_scene": args.min_scene,
-            "frame_skip": args.skip_frames,
-            "video_codec": args.video_codec,
-            "container": args.container,
-            "quality": args.quality,
-            "vad": args.vad,
-            "vad_buffer": args.vad_buffer,
-            "vad_speaker": args.vad_speaker,
-            "vad_speaker_threshold": args.vad_speaker_threshold,
-            "snap_cuts": args.snap_cuts,
-            "skip_intro": args.skip_intro,
-            "skip_outro": args.skip_outro,
-            "export_clips_folder": args.export_clips_folder,
-            "export_xml": args.export_xml,
-            "audio_normalize": args.normalize_audio,
-            "deinterlace": args.deinterlace,
-            "fps": args.fps,
-        }
-        for bline in SystemTelemetry.format_session_banner(session_config):
-            logging.info(bline)
-            if queue:
-                queue.put(("log", bline))
-
-        # 2. Direct Render from Reviewed Intervals (skips re-scanning!)
-        if args.intervals_json_file:
-            intervals_path = Path(args.intervals_json_file).resolve()
-            with open(intervals_path, "r", encoding="utf-8") as f:
-                raw_intervals = json.load(f)
-
-            render_intervals = []
-            for item in raw_intervals:
-                src_v = item.get("source") or (str(video_path) if isinstance(video_path, Path) else str(video_path))
-                s = float(item.get("start", 0.0))
-                e = float(item.get("end", 0.0))
-                avg_x = float(item.get("avg_x", 0.5))
-                render_intervals.append((src_v, s, e, avg_x))
-
-            target_ext = args.container if (args.container and args.container != "auto") else "mp4"
-            if args.output:
-                output_path = Path(args.output).resolve()
-                if args.container and args.container != "auto" and output_path.suffix.lower() != f".{target_ext}":
-                    output_path = output_path.with_suffix(f".{target_ext}")
-            else:
-                default_stem = Path(video_path).stem if isinstance(video_path, Path) else "scenepack"
-                parent_dir = Path(video_path).parent if isinstance(video_path, Path) else Path.cwd()
-                output_path = (parent_dir / f"{default_stem}_scenepack.{target_ext}").resolve()
-
-            logging.info(f"Direct rendering {len(render_intervals)} reviewed clips to: {output_path}")
-            generator.extract_and_concat(
-                video_path=video_path if isinstance(video_path, Path) else Path(render_intervals[0][0]),
-                intervals=render_intervals,
-                output_path=output_path,
-                aspect_ratio=args.aspect,
-                audio_track_index=args.audio_track,
-                export_quality=args.quality,
-                video_codec=args.video_codec,
-                container_format=args.container,
-                export_clips_folder=args.export_clips_folder,
-                auto_crop_black_bars=not args.no_crop_black_bars,
-                export_timeline_xml=args.export_xml,
-                audio_normalize=args.normalize_audio,
-                deinterlace=args.deinterlace,
-                export_fps=args.fps
-            )
-            if args.json_stream:
-                print(json.dumps({"type": "render_complete", "output": str(output_path)}))
-            return
-
-        # 3. Scan & Review or Full Generation with Reference Face
-        ref_paths = parse_reference_image_paths(args.image)
-        ref_image_path = ref_paths if len(ref_paths) > 1 else (ref_paths[0] if ref_paths else Path(args.image).resolve())
-
-        if args.scan_only:
-            # Perform scan and emit review checklist
-            intervals = generator.scan_and_prepare(
-                video_path=video_path,
-                ref_image_path=ref_image_path,
-                padding_before=max(0.0, args.pad_before),
-                padding_after=max(0.0, args.pad_after),
-                max_gap_tolerance=max(0.0, args.max_gap),
-                min_scene_duration=max(0.0, args.min_scene),
-                vad_enabled=args.vad,
-                vad_buffer=args.vad_buffer,
-                vad_speaker_enabled=args.vad_speaker,
-                vad_speaker_threshold=args.vad_speaker_threshold,
-                skip_intro=args.skip_intro,
-                skip_outro=args.skip_outro,
-                intro_mode=args.intro_mode,
-                intro_duration=args.intro_duration,
-                tolerance=args.tolerance,
-                snap_to_shots=args.snap_cuts
-            )
-
-            # Normalize intervals so source video path is guaranteed
-            normalized_intervals = []
-            for item in intervals:
-                if len(item) >= 4 and isinstance(item[0], (str, Path)):
-                    normalized_intervals.append(item)
-                else:
-                    src_v = str(video_path) if isinstance(video_path, Path) else str(video_path)
-                    s = float(item[0])
-                    e = float(item[1])
-                    avg_x = float(item[2]) if len(item) > 2 else 0.5
-                    normalized_intervals.append((src_v, s, e, avg_x))
-
-            # Extract thumbnails for Review
-            logging.info(f"Scanning complete! Generating thumbnails for {len(normalized_intervals)} detected scene clips...")
-            thumbnails = []
-            caps = {}
-            try:
-                for item in normalized_intervals:
-                    src_v = str(item[0])
-                    start_sec = float(item[1])
-                    if src_v not in caps:
-                        caps[src_v] = cv2.VideoCapture(src_v)
-                    cap = caps[src_v]
-                    try:
-                        if cap.isOpened():
-                            cap.set(cv2.CAP_PROP_POS_MSEC, start_sec * 1000.0)
-                            ret, frame = cap.read()
-                            if ret and frame is not None:
-                                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                                img = Image.fromarray(frame_rgb)
-                                img.thumbnail((160, 90), Image.Resampling.LANCZOS)
-                                thumbnails.append(img)
-                            else:
-                                thumbnails.append(None)
-                        else:
-                            thumbnails.append(None)
-                    except Exception:
-                        thumbnails.append(None)
-            finally:
-                for cap in caps.values():
-                    cap.release()
-
-            if queue:
-                queue.put(("show_review_checklist", (normalized_intervals, thumbnails)))
-            else:
-                print(json.dumps({"type": "review_ready", "intervals": normalized_intervals}))
-        else:
-            target_ext = args.container if (args.container and args.container != "auto") else "mp4"
-            if args.output:
-                output_path = Path(args.output).resolve()
-                if args.container and args.container != "auto" and output_path.suffix.lower() != f".{target_ext}":
-                    output_path = output_path.with_suffix(f".{target_ext}")
-            else:
-                output_path = (video_path.parent / f"{video_path.stem}_scenepack.{target_ext}").resolve()
-            generator.generate(
-                video_path=video_path,
-                ref_image_path=ref_image_path,
-                output_path=output_path,
-                padding_before=max(0.0, args.pad_before),
-                padding_after=max(0.0, args.pad_after),
-                max_gap_tolerance=max(0.0, args.max_gap),
-                min_scene_duration=max(0.0, args.min_scene),
-                aspect_ratio=args.aspect,
-                audio_track_index=args.audio_track,
-                export_quality=args.quality,
-                video_codec=args.video_codec,
-                container_format=args.container,
-                vad_enabled=args.vad,
-                vad_buffer=args.vad_buffer,
-                vad_speaker_enabled=args.vad_speaker,
-                vad_speaker_threshold=args.vad_speaker_threshold,
-                skip_intro=args.skip_intro,
-                skip_outro=args.skip_outro,
-                intro_mode=args.intro_mode,
-                intro_duration=args.intro_duration,
-                tolerance=args.tolerance,
-                export_clips_folder=args.export_clips_folder,
-                auto_crop_black_bars=not args.no_crop_black_bars,
-                export_timeline_xml=args.export_xml,
-                snap_to_shots=args.snap_cuts,
-                audio_normalize=args.normalize_audio,
-                deinterlace=args.deinterlace,
-                export_fps=args.fps
-            )
+        run(args, generator, queue)
+        # The gallery returns what it found instead of raising
+        if generator.is_cancelled:
+            raise OperationCancelled()
+    except OperationCancelled:
+        logging.info("Cancelled. Temporary files were removed.")
+        if args.prevent_sleep:
+            SleepInhibitor.allow_sleep()
+        if received["signal"] is not None and os.name == "posix":
+            # Die from the same signal, so the caller sees a cancelled process and not a failed one
+            signal.signal(received["signal"], signal.SIG_DFL)
+            os.kill(os.getpid(), received["signal"])
+        sys.exit(130)
     except Exception as e:
         logging.error(f"Scenepack processing failed: {str(e)}")
-        if args.json_stream:
-            print(json.dumps({"type": "error", "message": str(e)}))
+        if queue:
+            queue.put(("error", str(e)))
         sys.exit(1)
     finally:
         if args.prevent_sleep:
             SleepInhibitor.allow_sleep()
+
+
+def run(args: argparse.Namespace, generator: ScenePackGenerator, queue: Optional[JsonStreamQueueProxy]) -> None:
+    video_paths = parse_video_paths(args.video)
+    ext = args.container if args.container != "auto" else "mp4"
+    if args.output:
+        output_path = Path(args.output).resolve()
+        if args.container != "auto":
+            output_path = apply_container_extension(output_path, args.container)
+    else:
+        output_path = default_output_path(video_paths[0], len(video_paths), ext)
+
+    # Telemetry & Session Configuration Diagnostic Banner
+    session_config = {
+        "mode": args.mode,
+        "video_name": ", ".join(p.name for p in video_paths),
+        "character_name": Path(args.image).name if args.image else ("Review Intervals List" if args.intervals_json_file else "All Faces"),
+        "pad_before": args.pad_before,
+        "pad_after": args.pad_after,
+        "max_gap": args.max_gap,
+        "min_scene": args.min_scene,
+        "frame_skip": args.skip_frames,
+        "video_codec": args.video_codec,
+        "container": args.container,
+        "quality": args.quality,
+        "vad": args.vad,
+        "vad_buffer": args.vad_buffer,
+        "vad_speaker": args.vad_speaker,
+        "vad_speaker_threshold": args.vad_speaker_threshold,
+        "snap_cuts": args.snap_cuts,
+        "skip_intro": args.skip_intro,
+        "skip_outro": args.skip_outro,
+        "export_clips_folder": args.export_clips_folder,
+        "export_xml": args.export_xml,
+    }
+    for bline in SystemTelemetry.format_session_banner(session_config):
+        logging.info(bline)
+        if queue:
+            queue.put(("log", bline))
+
+    render_options = dict(
+        aspect_ratio=args.aspect,
+        audio_track_index=args.audio_track,
+        export_quality=args.quality,
+        video_codec=args.video_codec,
+        container_format=args.container,
+        export_clips_folder=args.export_clips_folder,
+        auto_crop_black_bars=not args.no_crop_black_bars,
+        export_timeline_xml=args.export_xml,
+        audio_normalize=args.normalize_audio,
+        deinterlace=args.deinterlace,
+        export_fps=args.fps
+    )
+
+    def report_render(result: Optional[Path]) -> None:
+        if queue:
+            queue.put(("render_complete", result))
+        else:
+            print(f"Saved: {result}")
+
+    # 2. Character gallery
+    if args.gallery_scan:
+        report = (lambda value, status: queue.put(("gallery_progress", value, status))) if queue else None
+        clusters = generator.discover_characters(video_paths[0], on_progress=report)
+        found = [{k: c[k] for k in ("id", "count", "crop_path")} for c in clusters]
+        if queue:
+            queue.put(("gallery_results", found))
+        else:
+            print(json.dumps(found, indent=2, ensure_ascii=False))
+        return
+
+    # 3. Direct Render from Reviewed Intervals (skips re-scanning!)
+    if args.intervals_json_file:
+        with open(args.intervals_json_file, "r", encoding="utf-8") as f:
+            raw_intervals = json.load(f)
+        if isinstance(raw_intervals, dict):
+            raw_intervals = raw_intervals.get("intervals", [])
+        render_intervals = [
+            (item.get("source") or str(video_paths[0]), float(item.get("start", 0.0)), float(item.get("end", 0.0)), float(item.get("avg_x", 0.5)))
+            for item in raw_intervals
+        ]
+        if not render_intervals:
+            raise ValueError("The list of clips to render is empty.")
+        logging.info(f"Direct rendering {len(render_intervals)} reviewed clips to: {output_path}")
+        report_render(generator.extract_and_concat(
+            video_path=Path(render_intervals[0][0]), intervals=render_intervals, output_path=output_path, **render_options
+        ))
+        return
+
+    ref_paths = parse_reference_image_paths(args.image)
+    scan_options = dict(
+        video_path=video_paths,
+        ref_image_path=ref_paths if len(ref_paths) > 1 else ref_paths[0],
+        padding_before=max(0.0, args.pad_before),
+        padding_after=max(0.0, args.pad_after),
+        max_gap_tolerance=max(0.0, args.max_gap),
+        min_scene_duration=max(0.0, args.min_scene),
+        vad_enabled=args.vad,
+        vad_buffer=args.vad_buffer,
+        vad_speaker_enabled=args.vad_speaker,
+        vad_speaker_threshold=args.vad_speaker_threshold,
+        skip_intro=args.skip_intro,
+        skip_outro=args.skip_outro,
+        intro_mode=args.intro_mode,
+        intro_duration=args.intro_duration,
+        tolerance=args.tolerance,
+        snap_to_shots=args.snap_cuts
+    )
+
+    # 4. Full generation
+    if not args.scan_only:
+        result = generator.generate(output_path=output_path, **scan_options, **render_options)
+        if result is None:
+            raise RuntimeError("The character was not found, so nothing was rendered.")
+        report_render(result)
+        return
+
+    # 5. Scan & Review
+    intervals = generator.scan_and_prepare(audio_track_index=args.audio_track, **scan_options)
+    normalized_intervals = [
+        item if len(item) >= 4 else (str(video_paths[0]), float(item[0]), float(item[1]), float(item[2]) if len(item) > 2 else 0.5)
+        for item in intervals
+    ]
+
+    logging.info(f"Scanning complete! Generating thumbnails for {len(normalized_intervals)} detected scene clips...")
+    thumbnails = generator.extract_thumbnails(normalized_intervals)
+    if queue:
+        queue.put(("show_review_checklist", (normalized_intervals, thumbnails)))
+    else:
+        print(json.dumps({"type": "review_ready", "intervals": normalized_intervals}))
 
 
 if __name__ == "__main__":

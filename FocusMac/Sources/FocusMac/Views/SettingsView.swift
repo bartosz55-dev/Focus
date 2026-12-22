@@ -422,7 +422,8 @@ public struct SettingsView: View {
         if appState.currentLanguage == "Polski" {
             return [
                 ("ALL", "Wszystkie"),
-                ("v2.0", "v2.0 Native"),
+                ("v2.4", "v2.4 Kodeki i NLE"),
+                ("v2.", "v2.0-v2.3 Native"),
                 ("v1.4", "v1.4x Szlif UI"),
                 ("v1.3", "v1.3x Jakość"),
                 ("v1.", "v1.0x-v1.2x"),
@@ -431,7 +432,8 @@ public struct SettingsView: View {
         } else {
             return [
                 ("ALL", "All Versions"),
-                ("v2.0", "v2.0 Native"),
+                ("v2.4", "v2.4 Codecs & NLE"),
+                ("v2.", "v2.0-v2.3 Native"),
                 ("v1.4", "v1.4x Polish"),
                 ("v1.3", "v1.3x Quality"),
                 ("v1.", "v1.0x-v1.2x"),
@@ -446,6 +448,9 @@ public struct SettingsView: View {
 
         if selectedVersionMilestone != "ALL" {
             list = list.filter { item in
+                if selectedVersionMilestone == "v2." {
+                    return item.version.hasPrefix("v2.") && !item.version.hasPrefix("v2.4")
+                }
                 if selectedVersionMilestone == "v1." {
                     return item.version.hasPrefix("v1.0") || item.version.hasPrefix("v1.1") || item.version.hasPrefix("v1.2")
                 }
@@ -520,9 +525,8 @@ public struct SettingsView: View {
                 Spacer()
 
                 Button(action: {
-                    appState.refreshEngineDiagnostics()
                     appState.refreshSystemHardware()
-                    appState.showToast(appState.currentLanguage == "Polski" ? "Zweryfikowano silnik i sprzęt" : "Verified Engine & Hardware", icon: "checkmark.circle")
+                    appState.refreshEngineDiagnostics(announce: true)
                 }) {
                     Text(appState.currentLanguage == "Polski" ? "Weryfikuj" : "Verify")
                         .font(.system(size: 10, weight: .semibold))
@@ -819,10 +823,8 @@ private func loadAllChangelog(lang: String) -> [ChangelogItem] {
     if isPolish, let cached = cachedChangelogPL, !cached.isEmpty { return cached }
     if !isPolish, let cached = cachedChangelogEN, !cached.isEmpty { return cached }
 
+    // Not Bundle.module: it stops the whole app when SwiftPM's resource bundle is not where it was built
     var urlsToTry: [URL] = []
-    if let moduleURL = Bundle.module.url(forResource: "changelog", withExtension: "json") {
-        urlsToTry.append(moduleURL)
-    }
     if let mainURL = Bundle.main.url(forResource: "changelog", withExtension: "json") {
         urlsToTry.append(mainURL)
     }
@@ -833,8 +835,6 @@ private func loadAllChangelog(lang: String) -> [ChangelogItem] {
     let bundleURL = Bundle.main.bundleURL
     let projectDir = bundleURL.deletingLastPathComponent().deletingLastPathComponent()
     urlsToTry.append(projectDir.appendingPathComponent("FocusMac/Sources/FocusMac/Resources/changelog.json"))
-    urlsToTry.append(URL(fileURLWithPath: "/Volumes/DyskNvmeE6XPG/Antigravity/Kwiatson cliping software copy 2/FocusMac/Sources/FocusMac/Resources/changelog.json"))
-    urlsToTry.append(URL(fileURLWithPath: "/Users/bartosz5500/Antigravity/Kwiatson cliping software copy 2/FocusMac/Sources/FocusMac/Resources/changelog.json"))
 
     for url in urlsToTry {
         if let data = try? Data(contentsOf: url),
@@ -858,6 +858,37 @@ private func loadAllChangelog(lang: String) -> [ChangelogItem] {
 }
 
 private let fallbackChangelogEntries: [ChangelogItem] = [
+    ChangelogItem(
+        version: "v2.4.4",
+        date: "2026-12-22",
+        title: "Reliability release: crashes, cancelling, sync and export accuracy",
+        points: [
+            "Native macOS app: opening the changelog or a clip preview no longer closes the app, and MKV clips can be previewed.",
+            "Cancel now stops FFmpeg at once and removes temporary files. The Qt window has its own Cancel button, and a job cancelled while it is still starting no longer runs in the background.",
+            "Exporting onto the source video is refused. Before, it overwrote the source.",
+            "Joined clips keep picture and sound in sync over the whole scenepack, with no gaps at the joins. Sources with different sizes, frame rates or no sound can be mixed.",
+            "Snap to cuts works again: camera cuts were not detected at all. Recordings with a variable frame rate are cut at the right times.",
+            "Opening and ending detection reads chapter names properly and no longer removes the first 90 seconds when no opening is found in a short video.",
+            "EDL, Premiere XML, marker and chapter files use exact frames, one reel per source and linked stereo sound.",
+            "Character gallery: portraits work as a reference in live action mode, and the native app can scan the gallery.",
+            "HDR sources are tone mapped to SDR, and black bars are removed only when they are on both sides.",
+            "Qt window: separate scenepacks per episode, TikTok and YouTube presets, decimal commas and thumbnails of loaded scans work. Russian and Ukrainian were removed from the language list because they had no translations.",
+            "Native macOS app: added loudness normalization, deinterlacing and black bar switches. Settings are remembered, and closing the window quits the app after asking if a job is running.",
+            "The remote agent requires an access token in the X-Focus-Token header. It is printed when the agent starts."
+        ]
+    ),
+    ChangelogItem(
+        version: "v2.4.3",
+        date: "2026-10-30",
+        title: "Universal NLE timeline suite, EBU R128 loudness normalization and camera cut snapping",
+        points: [
+            "Exported full timeline suite: Apple FCPXML (.xml for Premiere and DaVinci Resolve), CMX 3600 EDL (.edl for Avid and Vegas), CSV timeline markers (_markers.csv for marker import), and YouTube chapter timestamps.",
+            "Added ITU-R BS.1770-4 and EBU R128 broadcast loudness normalization (-16 LUFS integrated, -1.5 dB True Peak) for consistent dialogue levels across disparate source scenes.",
+            "Introduced smart camera cut snapping to align clip boundaries to shot transitions even when voice activity detection is turned off.",
+            "Integrated motion-adaptive bwdif deinterlacer for 1080i TV broadcasts and DVD rips.",
+            "Preserved exact fractional framerates (23.976, 29.97, 59.94 fps) to eliminate duplicate frame micro-stutters, with optional custom framerate conform."
+        ]
+    ),
     ChangelogItem(
         version: "v2.4.2",
         date: "2026-10-14",

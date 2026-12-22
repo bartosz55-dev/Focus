@@ -1,9 +1,11 @@
 import SwiftUI
 
 public struct MainWindowView: View {
-    @StateObject var appState = AppState()
+    @ObservedObject var appState: AppState
 
-    public init() {}
+    public init(appState: AppState) {
+        self.appState = appState
+    }
 
     public var body: some View {
         HStack(spacing: 0) {
@@ -40,10 +42,10 @@ public struct MainWindowView: View {
         .frame(minWidth: 920, idealWidth: 1060, minHeight: 680, idealHeight: 800)
         .preferredColorScheme(appState.preferredColorScheme)
         .sheet(item: $appState.previewClip) { clip in
-            if let video = appState.selectedVideoURLs.first {
-                NativeVideoPlayerView(clip: clip, videoURL: video) {
-                    appState.previewClip = nil
-                }
+            // Every clip knows its own episode; the first selected video is only the fallback for old scan files
+            let source = clip.source.isEmpty ? appState.selectedVideoURLs.first : URL(fileURLWithPath: clip.source)
+            NativeVideoPlayerView(clip: clip, videoURL: source, audioTrack: appState.settings.audioTrackIndex) {
+                appState.previewClip = nil
             }
         }
         .sheet(isPresented: $appState.showAboutSheet) {

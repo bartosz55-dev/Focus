@@ -1,3 +1,4 @@
+import _sandbox  # noqa: F401  (keeps tests out of the real home folder)
 import unittest
 import sys
 from pathlib import Path
@@ -30,6 +31,32 @@ class TestCLIScenePackGeneratorLogic(unittest.TestCase):
     def test_cli_merge_intervals_boundary_clamping(self):
         result1 = self.generator.merge_intervals([1.0], padding_before=3.0, padding_after=1.0, duration=100.0)
         self.assertEqual(result1, [(0.0, 2.0)])
+
+    def test_thumbnail_folder_is_made_on_demand_and_old_ones_go(self):
+        """Every command used to leave a folder behind, and nothing ever removed them."""
+        import io
+        import json
+        import os
+        import tempfile
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from PIL import Image
+        from scenepack_generator import JsonStreamQueueProxy
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tempfile, "tempdir", tmp), redirect_stdout(io.StringIO()) as out:
+            for name, age_days in (("focus_thumbs_old", 3), ("focus_thumbs_today", 0), ("somebody_elses", 30)):
+                folder = Path(tmp) / name
+                folder.mkdir()
+                (folder / "clip.jpg").write_bytes(b"x")
+                stamp = folder.stat().st_mtime - age_days * 86400
+                os.utime(folder, (stamp, stamp))
+            proxy = JsonStreamQueueProxy()
+            proxy.put(("progress", 0.5, "working"))
+            self.assertEqual(len(os.listdir(tmp)), 3)
+            proxy.put(("show_review_checklist", ([(1.0, 2.0, 0.5)], [Image.new("RGB", (16, 9))])))
+            clip = json.loads(out.getvalue().splitlines()[-1])["clips"][0]
+            self.assertTrue(Path(clip["thumb_path"]).is_file())
+            self.assertEqual(sorted(os.listdir(tmp)), sorted(["focus_thumbs_today", "somebody_elses", Path(clip["thumb_path"]).parent.name]))
 
     def test_json_stream_queue_proxy(self):
         """Verify JsonStreamQueueProxy emits valid JSON lines to stdout."""

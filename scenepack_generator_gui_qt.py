@@ -4,9 +4,10 @@ import json
 import logging
 import subprocess
 import platform
-import shutil
+import shutil  # noqa: F401  (checked by the packaging test)
+from collections import deque
 from pathlib import Path
-from typing import List, Tuple, Optional, Any, Dict, Union, Set, Callable
+from typing import List, Tuple, Optional, Any, Union
 
 # macOS specific GUI fixes to prevent Cocoa/Qt/OpenCV collisions and window hiding
 if sys.platform == "darwin":
@@ -15,17 +16,16 @@ if sys.platform == "darwin":
 
 import cv2
 
-from PySide6.QtCore import Qt, QUrl, QTimer, Slot, QRectF, QPropertyAnimation, QEasingCurve, QParallelAnimationGroup, QSequentialAnimationGroup, QPoint
+from PySide6.QtCore import Qt, QUrl, QTimer, Slot, QRectF, QPropertyAnimation, QEasingCurve, QPoint
 from PySide6.QtGui import QFont, QPixmap, QImage, QDesktopServices, QPainter, QColor, QPen, QIcon, QLinearGradient
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QPushButton, QLineEdit, QCheckBox, QSlider, QProgressBar, QComboBox,
-    QScrollArea, QTabWidget, QFrame, QMessageBox, QFileDialog, QTextEdit,
-    QSplitter, QStackedWidget, QButtonGroup, QRadioButton, QAbstractItemView,
+    QScrollArea, QFrame, QMessageBox, QFileDialog, QTextEdit,
+    QStackedWidget, QButtonGroup, QRadioButton, QAbstractItemView,
     QTableWidget, QTableWidgetItem, QHeaderView, QSizePolicy, QDialog, QSplashScreen,
-    QGraphicsOpacityEffect, QListWidget, QListWidgetItem, QColorDialog, QInputDialog
+    QGraphicsOpacityEffect, QColorDialog, QInputDialog
 )
-import gc
 
 # Import shared backend engine and helpers from scenepack_generator_backend
 import scenepack_generator_backend as sg_engine
@@ -33,10 +33,11 @@ from scenepack_generator_backend import (
     ScenePackGenerator, get_translation, canonicalize_mode, APP_VERSION,
     get_changelog_text, get_app_dir, parse_video_paths, natural_sort_key,
     SleepInhibitor, PresetManager, generate_scene_standard_filename,
-    ThreadOptimizer, SystemTelemetry
+    ThreadOptimizer, SystemTelemetry, TRANSLATIONS,
+    apply_container_extension, get_app_support_dir, write_json_atomic
 )
 from scenepack_generator_workers_qt import (
-    QtLogHandler, QtQueueProxy, ScanWorker, RenderWorker, GalleryScanWorker, AudioTrackWorker, MasterConcatWorker
+    QtLogHandler, QtQueueProxy, ScanWorker, RenderWorker, GalleryScanWorker, AudioTrackWorker, ThumbnailWorker
 )
 
 def fix_qt_ampersand(text: str) -> str:
@@ -419,7 +420,7 @@ class PreferencesDialog(QDialog):
         lang_layout.addWidget(self.lbl_card_lang)
 
         self.combo_lang = QComboBox()
-        self.combo_lang.addItems(["Polski", "English", "Deutsch", "Español", "Français", "Русский", "Українська", "日本語"])
+        self.combo_lang.addItems([name for name in ("Polski", "English", "Deutsch", "Español", "Français", "Русский", "Українська", "日本語") if name in TRANSLATIONS])
         self.combo_lang.setCurrentText(cur_lang)
         self.combo_lang.currentTextChanged.connect(self._on_language_changed)
         lang_layout.addWidget(self.combo_lang)
@@ -504,9 +505,9 @@ class PreferencesDialog(QDialog):
         ver_layout.addWidget(lbl_ver_title)
 
         ver_desc_text = (
-            "Wydanie v2.4.3 • Universal NLE Timeline Suite, EBU R128 Loudness Normalization & Camera Cut Snapping"
+            f"Wydanie {APP_VERSION} • Universal NLE Timeline Suite, EBU R128 Loudness Normalization & Camera Cut Snapping"
             if cur_lang == "Polski" else
-            "Release v2.4.3 • Universal NLE Timeline Suite, EBU R128 Loudness Normalization & Camera Cut Snapping"
+            f"Release {APP_VERSION} • Universal NLE Timeline Suite, EBU R128 Loudness Normalization & Camera Cut Snapping"
         )
         lbl_ver_desc = QLabel(ver_desc_text)
         lbl_ver_desc.setStyleSheet("color: #94A3B8; font-size: 11px;")
@@ -660,6 +661,15 @@ class FocusApp(QMainWindow):
         self.render_worker: Optional[RenderWorker] = None
         self.gallery_worker: Optional[GalleryScanWorker] = None
         self.audio_worker: Optional[AudioTrackWorker] = None
+        self.thumbnail_worker: Optional[ThumbnailWorker] = None
+        self.retired_workers: List[Any] = []  # still finishing after being replaced
+
+        self.log_lines: deque = deque(maxlen=5000)
+        self.progress_animations: dict = {}
+        self.finished_outputs: set = set()
+        # Auto-Tune may adjust the timing only as long as the user has not chosen values
+        self.tuning_is_automatic = bool(self.settings.get("tuning_is_automatic", all(
+            self.settings.get(key) == value for key, value in self.TUNING_DEFAULTS.items())))
 
         self.batch_queue_files: List[str] = []
         self.current_batch_index: int = -1
@@ -671,9 +681,14 @@ class FocusApp(QMainWindow):
         self._apply_theme(self.current_theme)
         self._apply_language(self.current_lang)
         self._setup_logging()
+        QApplication.styleHints().colorSchemeChanged.connect(self._on_system_theme_changed)
 
         logging.info("Focus GUI (PySide6 / Qt 6) initialized successfully.")
         self.queue_proxy.put(("log", "Welcome to Focus! AI Scenepack Generator ready."))
+
+    def _button_text(self, key: str) -> str:
+        """Translated text for a button or checkbox, where Qt would swallow a single '&' as a shortcut marker."""
+        return fix_qt_ampersand(get_translation(self.current_lang, key))
 
     def _tr(self, key: str, default: str = "") -> str:
         """Helper to get translated string with fallback."""
@@ -714,45 +729,76 @@ class FocusApp(QMainWindow):
                 logging.warning(f"Failed to load settings from {settings_path}: {e}")
         return default_settings
 
+    @staticmethod
+    def _parse_number(text: str, default: float) -> float:
+        """Reads a number typed with either a decimal point or a decimal comma. Empty means the default."""
+        text = text.strip().replace(",", ".")
+        return float(text) if text else float(default)
+
+    TUNING_DEFAULTS = {"pad_before": 2.0, "pad_after": 2.0, "max_gap_tolerance": 1.5, "min_scene_duration": 1.0, "frame_skip": 15}
+
+    def _mark_tuning_as_custom(self, *_):
+        """From here on the values belong to the user, so picking a video must not replace them."""
+        self.tuning_is_automatic = False
+
     def save_current_settings(self, *_):
+        numbers = {
+            "pad_before": self.input_pad_before, "pad_after": self.input_pad_after,
+            "max_gap_tolerance": self.input_max_gap, "min_scene_duration": self.input_min_scene,
+            "frame_skip": self.input_frame_skip, "vad_buffer": self.input_vad_buffer,
+            "intro_duration": self.input_intro_duration
+        }
+        for key, field in numbers.items():
+            # One half-typed number must not keep every other setting from being saved
+            try:
+                value = self._parse_number(field.text(), self.settings.get(key, 0))
+                self.settings[key] = int(value) if key in ("frame_skip", "vad_buffer") else value
+            except ValueError:
+                logging.debug(f"Ignoring invalid value for {key}: {field.text()!r}")
+        self.settings.update({
+            "export_quality": self.combo_export_quality.currentText(),
+            "video_codec": self.combo_video_codec.currentText(),
+            "container_format": self.combo_container.currentText(),
+            "aspect_ratio": self.ASPECT_NAMES[max(0, self.combo_aspect.currentIndex())],
+            "vad_enabled": self.chk_vad.isChecked(),
+            "vad_speaker_enabled": self.chk_speaker.isChecked(),
+            "vad_speaker_threshold": float(self.slider_speaker.value()) / 100.0,
+            "skip_intro": self.chk_skip_intro.isChecked(),
+            "skip_outro": self.chk_skip_outro.isChecked(),
+            "intro_mode": self.combo_intro_mode.currentText(),
+            "auto_render": self.chk_auto_render.isChecked(),
+            "export_clips_folder": self.chk_export_clips_folder.isChecked(),
+            "auto_crop_black_bars": self.chk_auto_crop.isChecked(),
+            "export_timeline_xml": self.chk_export_xml.isChecked(),
+            "snap_to_shots": self.chk_snap_cuts.isChecked(),
+            "audio_normalize": self.chk_audio_normalize.isChecked(),
+            "deinterlace": self.chk_deinterlace.isChecked(),
+            "prevent_sleep": self.prevent_sleep_enabled,
+            "tuning_is_automatic": self.tuning_is_automatic,
+            "theme": self.current_theme,
+            "language": self.current_lang,
+            "default_mode": self.current_mode
+        })
         try:
-            self.settings.update({
-                "pad_before": float(self.input_pad_before.text() or 2.0),
-                "pad_after": float(self.input_pad_after.text() or 2.0),
-                "max_gap_tolerance": float(self.input_max_gap.text() or 1.5),
-                "min_scene_duration": float(self.input_min_scene.text() or 1.0),
-                "frame_skip": int(self.input_frame_skip.text() or 15),
-                "export_quality": self.combo_export_quality.currentText(),
-                "video_codec": getattr(self, 'combo_video_codec', None) and self.combo_video_codec.currentText() or "Auto (Fastest Hardware H.264)",
-                "container_format": getattr(self, 'combo_container', None) and self.combo_container.currentText() or "MP4 (.mp4)",
-                "aspect_ratio": self.combo_aspect.currentText(),
-                "vad_enabled": self.chk_vad.isChecked(),
-                "vad_buffer": int(self.input_vad_buffer.text() or 300),
-                "vad_speaker_enabled": self.chk_speaker.isChecked(),
-                "vad_speaker_threshold": float(self.slider_speaker.value()) / 100.0,
-                "skip_intro": getattr(self, 'chk_skip_intro', None) and self.chk_skip_intro.isChecked(),
-                "skip_outro": getattr(self, 'chk_skip_outro', None) and self.chk_skip_outro.isChecked(),
-                "intro_mode": getattr(self, 'combo_intro_mode', None) and self.combo_intro_mode.currentText(),
-                "intro_duration": float(getattr(self, 'input_intro_duration', None) and self.input_intro_duration.text() or 90),
-                "auto_render": getattr(self, 'chk_auto_render', None) and self.chk_auto_render.isChecked(),
-                "export_clips_folder": getattr(self, 'chk_export_clips_folder', None) and self.chk_export_clips_folder.isChecked(),
-                "auto_crop_black_bars": getattr(self, 'chk_auto_crop', None) and self.chk_auto_crop.isChecked(),
-                "export_timeline_xml": getattr(self, 'chk_export_xml', None) and self.chk_export_xml.isChecked(),
-                "snap_to_shots": getattr(self, 'chk_snap_cuts', None) and self.chk_snap_cuts.isChecked(),
-                "audio_normalize": getattr(self, 'chk_audio_normalize', None) and self.chk_audio_normalize.isChecked(),
-                "deinterlace": getattr(self, 'chk_deinterlace', None) and self.chk_deinterlace.isChecked(),
-                "prevent_sleep": getattr(self, 'prevent_sleep_enabled', True),
-                "play_sound": self.settings.get("play_sound", True),
-                "appearance_mode": self.settings.get("appearance_mode", "Dark"),
-                "theme": self.current_theme,
-                "language": self.current_lang,
-                "default_mode": self.current_mode
-            })
-            settings_path = Path.home() / ".focus_settings.json"
-            with open(settings_path, "w", encoding="utf-8") as f:
-                json.dump(self.settings, f, indent=4)
+            write_json_atomic(Path.home() / ".focus_settings.json", self.settings, indent=4)
         except Exception as e:
-            logging.debug(f"Note: Could not save settings: {e}")
+            logging.warning(f"Could not save settings: {e}")
+
+    # Language-independent names, shared with the native macOS app through ~/.focus_presets.json
+    ASPECT_NAMES = ("16:9 Original", "9:16 Vertical (Auto-Track)", "9:16 Blurred Background")
+
+    @staticmethod
+    def _aspect_index(name: Any) -> int:
+        """Finds the aspect mode in a name saved by any language version of either app."""
+        name = str(name or "").lower()
+        if "9:16" not in name:
+            return 0
+        return 2 if any(k in name for k in ("blur", "rozm", "background")) else 1
+
+    def _reset_audio_tracks(self):
+        self.combo_audio_track.clear()
+        self.combo_audio_track.addItem("Default Audio Stream (Track 1)", 0)
+        self.combo_audio_track.addItem(self._tr("audio_all_tracks", "Keep All Audio Tracks (Multi-Audio)"), -1)
 
     def open_preferences(self):
         dlg = PreferencesDialog(self)
@@ -769,9 +815,8 @@ class FocusApp(QMainWindow):
         self.queue_proxy.show_review_signal.connect(self._on_show_review_checklist)
         self.queue_proxy.render_complete_signal.connect(self._on_render_complete)
         self.queue_proxy.error_signal.connect(self._on_error_msg)
-        self.queue_proxy.reset_btn_signal.connect(self._on_reset_buttons)
         self.queue_proxy.audio_tracks_signal.connect(self._on_audio_tracks_loaded)
-        self.queue_proxy.master_concat_complete_signal.connect(self._on_master_concat_complete)
+        self.queue_proxy.cancelled_signal.connect(self._on_cancelled)
         self.queue_proxy.episode_progress_signal.connect(self._on_episode_progress)
 
     @Slot(list)
@@ -780,22 +825,11 @@ class FocusApp(QMainWindow):
         for stream_idx, label in tracks:
             self.combo_audio_track.addItem(label, stream_idx)
         self.combo_audio_track.addItem(self._tr("audio_all_tracks", "Keep All Audio Tracks (Multi-Audio)"), -1)
-        valid_paths = self.get_input_video_paths()
-        if hasattr(self, 'lbl_video_path') and valid_paths:
-            if len(valid_paths) == 1:
-                self.lbl_video_path.setText(valid_paths[0].name)
-            else:
-                names = [p.name for p in valid_paths]
-                if len(names) <= 2:
-                    display_txt = f"🎬 {len(valid_paths)} Videos Selected ({', '.join(names)})"
-                else:
-                    display_txt = f"🎬 {len(valid_paths)} Videos Selected ({names[0]}, {names[1]}... +{len(names)-2} more)"
-                self.lbl_video_path.setText(display_txt)
 
     def _setup_logging(self):
-        handler = QtLogHandler(self.queue_proxy.log_signal)
-        handler.setFormatter(logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s", "%H:%M:%S"))
-        logging.getLogger().addHandler(handler)
+        self.log_handler = QtLogHandler(self.queue_proxy.log_signal)
+        self.log_handler.setFormatter(logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s", "%H:%M:%S"))
+        logging.getLogger().addHandler(self.log_handler)
         logging.getLogger().setLevel(logging.INFO)
 
     def _init_ui(self):
@@ -1216,6 +1250,8 @@ class FocusApp(QMainWindow):
             get_translation(self.current_lang, "aspect_9_16_vert"),
             get_translation(self.current_lang, "aspect_9_16_blur")
         ])
+        self.combo_aspect.setCurrentIndex(self._aspect_index(self.settings.get("aspect_ratio")))
+        self.combo_aspect.currentIndexChanged.connect(self.save_current_settings)
         self.combo_aspect.setFixedHeight(30)
         box_ar.addWidget(self.lbl_aspect_title)
         box_ar.addWidget(self.combo_aspect)
@@ -1321,6 +1357,7 @@ class FocusApp(QMainWindow):
         set_layout.addWidget(detect_group)
 
         for edit in (self.input_pad_before, self.input_pad_after, self.input_max_gap, self.input_min_scene, self.input_frame_skip):
+            edit.textEdited.connect(self._mark_tuning_as_custom)
             edit.editingFinished.connect(self.save_current_settings)
 
         # Section C: Audio & Dialogue Protection (VAD & Speaker Verification)
@@ -1428,10 +1465,10 @@ class FocusApp(QMainWindow):
         self.input_intro_duration.setFixedHeight(28)
         self.input_intro_duration.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.input_intro_duration.editingFinished.connect(self.save_current_settings)
-        lbl_unit_dur = QLabel("s")
-        lbl_unit_dur.setObjectName("SubText")
+        self.lbl_unit_dur = QLabel("s")
+        self.lbl_unit_dur.setObjectName("SubText")
         intro_box.addWidget(self.input_intro_duration)
-        intro_box.addWidget(lbl_unit_dur)
+        intro_box.addWidget(self.lbl_unit_dur)
 
         intro_box.addSpacing(14)
         self.chk_auto_render = QCheckBox(get_translation(self.current_lang, "auto_render_enable"))
@@ -1477,7 +1514,7 @@ class FocusApp(QMainWindow):
         self.chk_audio_normalize.toggled.connect(self.save_current_settings)
         export_opts_box.addWidget(self.chk_audio_normalize)
 
-        self.chk_deinterlace = QCheckBox(get_translation(self.current_lang, "deinterlace_enable"))
+        self.chk_deinterlace = QCheckBox(self._button_text("deinterlace_enable"))
         self.chk_deinterlace.setChecked(self.settings.get("deinterlace", False))
         self.chk_deinterlace.setToolTip(get_translation(self.current_lang, "tt_deinterlace"))
         self.chk_deinterlace.toggled.connect(self.save_current_settings)
@@ -1501,7 +1538,7 @@ class FocusApp(QMainWindow):
         is_custom = "custom" in self.combo_intro_mode.currentText().lower() or "własny" in self.combo_intro_mode.currentText().lower()
         self.lbl_intro_dur.setVisible(is_custom)
         self.input_intro_duration.setVisible(is_custom)
-        lbl_unit_dur.setVisible(is_custom)
+        self.lbl_unit_dur.setVisible(is_custom)
 
         self.gen_content_layout.addWidget(self.settings_card)
 
@@ -1514,12 +1551,19 @@ class FocusApp(QMainWindow):
         action_btns_row = QHBoxLayout()
         action_btns_row.setSpacing(10)
 
-        self.btn_generate = QPushButton(get_translation(self.current_lang, "generate"))
+        self.btn_generate = QPushButton(self._button_text("generate"))
         self.btn_generate.setObjectName("PrimaryActionBtn")
         self.btn_generate.setFixedHeight(46)
         self.btn_generate.setFont(get_system_font(13, QFont.Weight.Bold))
-        self.btn_generate.clicked.connect(self.start_scan)
+        self.btn_generate.clicked.connect(self.start_processing)
         action_btns_row.addWidget(self.btn_generate, 3)
+
+        self.btn_cancel = QPushButton(self._tr("btn_cancel", "Cancel"))
+        self.btn_cancel.setFixedHeight(46)
+        self.btn_cancel.setFont(get_system_font(11, QFont.Weight.Bold))
+        self.btn_cancel.setVisible(False)
+        self.btn_cancel.clicked.connect(self.cancel_current_job)
+        action_btns_row.addWidget(self.btn_cancel, 1)
 
         self.btn_main_load_scan = QPushButton(get_translation(self.current_lang, "load_scan_btn"))
         self.btn_main_load_scan.setFixedHeight(46)
@@ -1633,6 +1677,7 @@ class FocusApp(QMainWindow):
         self.input_log_filter = QLineEdit()
         self.input_log_filter.setPlaceholderText("Filter logs...")
         self.input_log_filter.setFixedWidth(140)
+        self.input_log_filter.textChanged.connect(self._apply_log_filter)
         log_header.addWidget(self.input_log_filter)
         
         self.btn_copy_diag = QPushButton("Copy Diagnostics")
@@ -1644,6 +1689,7 @@ class FocusApp(QMainWindow):
         self.txt_log.setReadOnly(True)
         self.txt_log.setFixedHeight(140)
         self.txt_log.setObjectName("LogConsole")
+        self.txt_log.document().setMaximumBlockCount(5000)
         self.txt_log.setFont(QFont("Consolas", 10))
         log_layout.addWidget(self.txt_log)
         self.gen_content_layout.addWidget(self.log_card)
@@ -1711,13 +1757,7 @@ class FocusApp(QMainWindow):
 
         mode = self.settings.get("appearance_mode", "Dark")
         if mode == "System":
-            try:
-                import darkdetect
-                is_dark = darkdetect.isDark() if hasattr(darkdetect, 'isDark') else True
-                if is_dark is None:
-                    is_dark = True
-            except Exception:
-                is_dark = True
+            is_dark = QApplication.styleHints().colorScheme() != Qt.ColorScheme.Light
         else:
             is_dark = (mode != "Light")
 
@@ -1758,7 +1798,6 @@ class FocusApp(QMainWindow):
             btn_border = "#2E3748"
             btn_pressed = "#131720"
             table_bg = "#14171F"
-            table_alt = "#181C25"
             log_bg = "#0B0E14"
             log_text = "#38BDF8"
             dialog_bg = "#11141C"
@@ -1778,7 +1817,6 @@ class FocusApp(QMainWindow):
             btn_border = "#CBD5E1"
             btn_pressed = "#E2E8F0"
             table_bg = "#FFFFFF"
-            table_alt = "#F8FAFC"
             log_bg = "#1E293B"
             log_text = "#38BDF8"
             dialog_bg = "#FFFFFF"
@@ -2080,6 +2118,11 @@ class FocusApp(QMainWindow):
 
         self.save_current_settings()
 
+    @Slot()
+    def _on_system_theme_changed(self):
+        if self.settings.get("appearance_mode") == "System":
+            self._apply_theme()
+
     def _apply_language(self, lang_name: str):
         self.current_lang = lang_name
         self.lbl_dashboard.setText(get_translation(lang_name, "dashboard"))
@@ -2181,7 +2224,7 @@ class FocusApp(QMainWindow):
             self.lbl_intro_dur.setText(get_translation(lang_name, "intro_duration_lbl"))
 
         if hasattr(self, "btn_generate"):
-            self.btn_generate.setText(get_translation(lang_name, "generate"))
+            self.btn_generate.setText(self._button_text("generate"))
         if hasattr(self, "btn_main_load_scan"):
             self.btn_main_load_scan.setText(get_translation(lang_name, "load_scan_btn"))
         if hasattr(self, "btn_load_scan"):
@@ -2210,14 +2253,20 @@ class FocusApp(QMainWindow):
             self.chk_audio_normalize.setText(get_translation(lang_name, "audio_normalize_enable"))
             self.chk_audio_normalize.setToolTip(get_translation(lang_name, "tt_audio_normalize"))
         if hasattr(self, "chk_deinterlace"):
-            self.chk_deinterlace.setText(get_translation(lang_name, "deinterlace_enable"))
+            self.chk_deinterlace.setText(self._button_text("deinterlace_enable"))
             self.chk_deinterlace.setToolTip(get_translation(lang_name, "tt_deinterlace"))
         if hasattr(self, "btn_select_all"):
             self.btn_select_all.setText(f"✅ {get_translation(lang_name, 'select_all')}")
         if hasattr(self, "btn_deselect_all"):
             self.btn_deselect_all.setText(f"❌ {get_translation(lang_name, 'deselect_all')}")
         if hasattr(self, "btn_render"):
-            self.btn_render.setText(get_translation(lang_name, "btn_render"))
+            self.btn_render.setText(self._button_text("btn_render"))
+        if hasattr(self, "btn_cancel"):
+            self.btn_cancel.setText(self._tr("btn_cancel", "Cancel"))
+        if not self.video_path_str:
+            self.lbl_video_path.setText(get_translation(lang_name, "no_video"))
+        if not self.output_path_str:
+            self.lbl_output_path.setText(get_translation(lang_name, "no_output"))
         if hasattr(self, "lbl_log_title"):
             self.lbl_log_title.setText(get_translation(lang_name, "logs_title"))
 
@@ -2270,18 +2319,16 @@ class FocusApp(QMainWindow):
             is_custom = "custom" in text or "własny" in text
             self.lbl_intro_dur.setVisible(is_custom)
             self.input_intro_duration.setVisible(is_custom)
+            self.lbl_unit_dur.setVisible(is_custom)
             self.save_current_settings()
 
     def _on_mode_switched(self, selected_mode: str):
         self.current_mode = selected_mode
-        if selected_mode == "Anime":
-            self.btn_mode_anime.setChecked(True)
-            self.btn_mode_real.setChecked(False)
-        else:
-            self.btn_mode_real.setChecked(True)
-            self.btn_mode_anime.setChecked(False)
+        self.btn_mode_anime.setChecked(selected_mode == "Anime")
+        self.btn_mode_real.setChecked(selected_mode != "Anime")
         self.save_current_settings()
-        self.apply_auto_tune()
+        if self.tuning_is_automatic:
+            self.apply_auto_tune()
 
     def _switch_main_view(self, index: int):
         self.stacked_view.setCurrentIndex(index)
@@ -2365,42 +2412,42 @@ class FocusApp(QMainWindow):
     def set_selected_video_files(self, paths: List[str]):
         if not paths:
             return
-        
+
         valid_paths = [p for p in paths if p and os.path.isfile(p)]
         if not valid_paths:
             QMessageBox.warning(self, "No Valid Videos", "None of the selected video files exist on disk.")
             return
 
-        valid_paths = sorted(list(dict.fromkeys(valid_paths)), key=natural_sort_key)
+        valid_paths = sorted(dict.fromkeys(valid_paths), key=natural_sort_key)
+        self.batch_queue_files = list(valid_paths)
 
-        self.batch_queue_files.clear()
-        if hasattr(self, 'list_batch_queue'):
-            self.list_batch_queue.clear()
-        for p in valid_paths:
-            self.batch_queue_files.append(p)
-            if hasattr(self, 'list_batch_queue'):
-                self.list_batch_queue.addItem(Path(p).name)
+        # A finished scenepack belongs to the previous video; keeping its name would overwrite it
+        if self.output_path_str and self.output_path_str in self.finished_outputs:
+            self.output_path_str = ""
+            self.lbl_output_path.setText(get_translation(self.current_lang, "no_output"))
 
-        if len(valid_paths) == 1:
-            self.video_path_str = valid_paths[0]
-            self.lbl_video_path.setText(f"🎬 {Path(valid_paths[0]).name}")
-            if hasattr(self, 'lbl_batch_status'):
-                self.lbl_batch_status.setText("Batch Processing Queue (1 file ready)")
-        else:
-            self.video_path_str = ";".join(valid_paths)
-            names = [Path(p).name for p in valid_paths]
-            if len(names) <= 2:
-                display_txt = f"🎬 {len(valid_paths)} Videos Selected ({', '.join(names)})"
-            else:
-                display_txt = f"🎬 {len(valid_paths)} Videos Selected ({names[0]}, {names[1]}... +{len(names)-2} more)"
-            self.lbl_video_path.setText(display_txt)
-            if hasattr(self, 'lbl_batch_status'):
-                self.lbl_batch_status.setText(f"Batch Processing Queue ({len(valid_paths)} file(s) ready in order S01->S02)")
+        self.video_path_str = ";".join(valid_paths)
+        self.lbl_video_path.setText(self._describe_videos(valid_paths))
 
-        self.apply_auto_tune()
-        
+        if self.tuning_is_automatic:
+            self.apply_auto_tune()
+
+        # The previous probe may still be running; dropping its last reference would crash the app
+        if self.audio_worker and self.audio_worker.isRunning():
+            self.audio_worker.cancel()
+            old_worker = self.audio_worker
+            self.retired_workers.append(old_worker)
+            old_worker.finished.connect(lambda w=old_worker: self.retired_workers.remove(w))
         self.audio_worker = AudioTrackWorker(ScenePackGenerator, valid_paths[0], self.current_mode, self.queue_proxy)
         self.audio_worker.start()
+
+    @staticmethod
+    def _describe_videos(paths: List[Any]) -> str:
+        names = [Path(p).name for p in paths]
+        if len(names) == 1:
+            return f"🎬 {names[0]}"
+        shown = ", ".join(names) if len(names) == 2 else f"{names[0]}, {names[1]}... +{len(names) - 2} more"
+        return f"🎬 {len(names)} Videos Selected ({shown})"
 
     def select_video(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "Select Input Video(s)", "", "Video Files (*.mp4 *.mkv *.mov *.avi *.webm *.flv *.m4v *.ts);;All Files (*.*)")
@@ -2531,40 +2578,32 @@ class FocusApp(QMainWindow):
 
     def _update_output_path_extension(self, target_ext: str):
         if self.output_path_str:
-            p = Path(self.output_path_str)
-            if p.suffix.lower() != f".{target_ext}":
-                new_path = str(p.with_suffix(f".{target_ext}"))
-                self.output_path_str = new_path
-                self.lbl_output_path.setText(Path(new_path).name)
+            self.output_path_str = str(apply_container_extension(self.output_path_str, target_ext))
+            self.lbl_output_path.setText(Path(self.output_path_str).name)
 
     def select_output(self):
         valid_paths = self.get_input_video_paths()
-        v_stem = valid_paths[0].stem if valid_paths else "scenepack"
-        first_img = self.image_path_str.split(";")[0].strip() if self.image_path_str else ""
-        char_name = Path(first_img).stem if first_img else ""
-        suggested_name = generate_scene_standard_filename(v_stem, character_name=char_name)
         target_ext = self._get_selected_container_format_cli()
-        suggested_name = str(Path(suggested_name).with_suffix(f".{target_ext}"))
+        suggested_name = generate_scene_standard_filename(valid_paths[0].stem if valid_paths else "scenepack", character_name=self._character_name())
+        suggested_name = apply_container_extension(suggested_name, target_ext).name
         default_dir = Path(self.output_path_str).parent if self.output_path_str else (valid_paths[0].parent if valid_paths else Path.home() / "Desktop")
-        suggested_path = str(default_dir / suggested_name)
         filter_str = f"Video Files (*.{target_ext});;MP4 Video (*.mp4);;QuickTime MOV (*.mov);;Matroska Video (*.mkv);;All Files (*.*)"
-        path, _ = QFileDialog.getSaveFileName(self, "Save Output As", suggested_path, filter_str)
+        path, _ = QFileDialog.getSaveFileName(self, "Save Output As", str(default_dir / suggested_name), filter_str)
         if path:
-            if not any(path.lower().endswith(ext) for ext in [".mp4", ".mov", ".mkv"]):
+            if Path(path).suffix.lower() not in (".mp4", ".mov", ".mkv"):
                 path += f".{target_ext}"
             self.output_path_str = path
+            self.finished_outputs.discard(path)  # chosen again on purpose
             self.lbl_output_path.setText(Path(path).name)
 
     def load_scan_from_file(self):
         """Loads a previously saved scan checkpoint JSON file and populates the review table."""
         try:
-            start_dir = str(Path.home() / "Library" / "Application Support" / "Focus")
-            if not os.path.exists(start_dir):
-                start_dir = str(Path.home())
+            start_dir = get_app_support_dir()
             file_path, _ = QFileDialog.getOpenFileName(
                 self,
                 "Select Saved Scan JSON / Checkpoint",
-                start_dir,
+                str(start_dir if start_dir.exists() else Path.home()),
                 "JSON Files (*.json);;All Files (*.*)"
             )
             if not file_path:
@@ -2572,104 +2611,74 @@ class FocusApp(QMainWindow):
 
             with open(file_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            raw_list = data.get("intervals", []) if isinstance(data, dict) else data
+            if isinstance(data, dict) and not self.video_path_str and data.get("video_path"):
+                self.video_path_str = str(data["video_path"])
 
-            raw_list = []
-            if isinstance(data, list):
-                raw_list = data
-            elif isinstance(data, dict):
-                raw_list = data.get("intervals", [])
-                if not self.video_path_str and data.get("video_path"):
-                    self.video_path_str = str(data["video_path"])
-                    self.lbl_video_path.setText(Path(self.video_path_str).name)
+            fallback_source = str(self.get_input_video_paths()[0]) if self.video_path_str else ""
+            clips = []
+            for item in raw_list:
+                if isinstance(item, dict):
+                    clips.append((str(item.get("source") or fallback_source), float(item.get("start", 0.0)),
+                                  float(item.get("end", 0.0)), float(item.get("avg_x", 0.5))))
+                elif len(item) >= 4 and isinstance(item[0], str):
+                    clips.append((item[0], float(item[1]), float(item[2]), float(item[3])))
+                elif len(item) >= 2:
+                    clips.append((fallback_source, float(item[0]), float(item[1]), float(item[2]) if len(item) > 2 else 0.5))
 
-            if not raw_list:
+            if not clips:
                 QMessageBox.warning(self, "Invalid Scan File", "No scene intervals found in the selected JSON file.")
                 return
 
-            normalized_intervals = []
-            source_videos = set()
-            for item in raw_list:
-                if isinstance(item, dict):
-                    src = item.get("source", self.video_path_str or "")
-                    s = float(item.get("start", 0.0))
-                    e = float(item.get("end", 0.0))
-                    avg = float(item.get("avg_x", 0.5))
-                    normalized_intervals.append((src, s, e, avg))
-                    if src:
-                        source_videos.add(src)
-                elif isinstance(item, (list, tuple)):
-                    if len(item) >= 4 and isinstance(item[0], str):
-                        normalized_intervals.append((str(item[0]), float(item[1]), float(item[2]), float(item[3])))
-                        source_videos.add(str(item[0]))
-                    elif len(item) >= 3:
-                        src = self.video_path_str or ""
-                        normalized_intervals.append((src, float(item[0]), float(item[1]), float(item[2])))
-                        if src:
-                            source_videos.add(src)
-                    elif len(item) == 2:
-                        src = self.video_path_str or ""
-                        normalized_intervals.append((src, float(item[0]), float(item[1]), 0.5))
-                        if src:
-                            source_videos.add(src)
+            sources = list(dict.fromkeys(c[0] for c in clips if c[0]))
+            if not self.video_path_str and sources:
+                self.batch_queue_files = sources
+                self.video_path_str = ";".join(sources)
+                self.lbl_video_path.setText(f"{len(sources)} video(s) linked from scan")
 
-            if not self.video_path_str and source_videos:
-                self.video_path_str = ";".join(sorted(source_videos))
-                self.lbl_video_path.setText(f"{len(source_videos)} video(s) linked from scan")
-
-            caps = {}
-            thumbnails = []
-            try:
-                for it in normalized_intervals:
-                    v_src = it[0] if it[0] else self.video_path_str
-                    if v_src and os.path.exists(v_src):
-                        if v_src not in caps:
-                            caps[v_src] = cv2.VideoCapture(v_src)
-                        cap = caps[v_src]
-                        fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
-                        mid = (it[1] + it[2]) / 2.0
-                        cap.set(cv2.CAP_PROP_POS_FRAMES, int(mid * fps))
-                        ret, frame = cap.read()
-                        if ret and frame is not None:
-                            h, w = frame.shape[:2]
-                            th_w = 120
-                            th_h = max(1, int(h * (th_w / max(1, w))))
-                            resized = cv2.resize(frame, (th_w, th_h))
-                            rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
-                            thumbnails.append(Image.fromarray(rgb))
-                        else:
-                            thumbnails.append(None)
-                    else:
-                        thumbnails.append(None)
-            except Exception as e:
-                logging.debug(f"Thumbnail generation for loaded scan: {e}")
-                thumbnails = [None] * len(normalized_intervals)
-            finally:
-                for c in caps.values():
-                    c.release()
-
-            self._on_show_review_checklist(normalized_intervals, thumbnails)
-            self.toast.show_toast(f"Loaded {len(normalized_intervals)} scene(s) from scan file!", "📁", 3500)
-            logging.info(f"Loaded {len(normalized_intervals)} intervals from {file_path}")
+            self._on_show_review_checklist(clips, [None] * len(clips))
+            self._load_thumbnails(clips)
+            self.toast.show_toast(f"Loaded {len(clips)} scene(s) from scan file!", "📁", 3500)
+            logging.info(f"Loaded {len(clips)} intervals from {file_path}")
         except Exception as e:
             logging.error(f"Failed to load scan file: {e}")
             QMessageBox.critical(self, "Load Scan Error", f"Could not load scan checkpoint:\n{str(e)}")
+
+    def _load_thumbnails(self, clips: List[Any]):
+        self._stop_worker(self.thumbnail_worker)
+        self.thumbnail_worker = ThumbnailWorker(ScenePackGenerator, clips)
+        self.thumbnail_worker.thumbnail_ready.connect(self._on_thumbnail_ready)
+        self.thumbnail_worker.start()
+
+    @Slot(int, object)
+    def _on_thumbnail_ready(self, index: int, image: Any):
+        label = self.table_review.cellWidget(index, 1)
+        if label is not None and self.sender() is self.thumbnail_worker:
+            label.setPixmap(self._pil_to_pixmap(image))
+
+    @staticmethod
+    def _pil_to_pixmap(image: Any) -> QPixmap:
+        data = image.convert("RGBA").tobytes("raw", "RGBA")
+        # .copy() detaches the picture from the Python buffer that is about to be freed
+        return QPixmap.fromImage(QImage(data, image.width, image.height, QImage.Format.Format_RGBA8888).copy())
+
+    @staticmethod
+    def _stop_worker(worker: Any, timeout_ms: int = 5000):
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            worker.wait(timeout_ms)
 
     def apply_auto_tune(self):
         mode = canonicalize_mode(self.current_mode)
         video_fps = 24.0
         valid_paths = self.get_input_video_paths()
         if valid_paths and valid_paths[0].is_file():
+            cap = cv2.VideoCapture(str(valid_paths[0]))
             try:
-                cap = cv2.VideoCapture(str(valid_paths[0]))
-                try:
-                    if cap.isOpened():
-                        fps_val = cap.get(cv2.CAP_PROP_FPS)
-                        if fps_val > 0:
-                            video_fps = fps_val
-                finally:
-                    cap.release()
-            except Exception:
-                pass
+                if cap.isOpened() and cap.get(cv2.CAP_PROP_FPS) > 0:
+                    video_fps = cap.get(cv2.CAP_PROP_FPS)
+            finally:
+                cap.release()
 
         if mode == "Anime":
             frame_skip, max_gap, pad_before, pad_after, min_scene = max(6, int(video_fps / 3.0)), 1.8, 0.8, 0.8, 0.8
@@ -2681,35 +2690,52 @@ class FocusApp(QMainWindow):
         self.input_max_gap.setText(str(max_gap))
         self.input_min_scene.setText(str(min_scene))
         self.input_frame_skip.setText(str(frame_skip))
+        self.tuning_is_automatic = True
         self.save_current_settings()
 
         msg = f"✨ Auto-Tune applied for '{mode}' mode ({video_fps:.1f} FPS)!"
         logging.info(msg)
         self.lbl_eta.setText(msg)
 
-    def _on_preset_selected(self, preset: str):
-        idx = self.combo_presets.currentIndex()
-        preset_str = preset.lower()
-        if idx == 0 or "auto" in preset_str or "zalecan" in preset_str:
-            self.apply_auto_tune()
-            return
-        elif idx == 1 or "fast" in preset_str or "tiktok" in preset_str or "szybk" in preset_str:
-            pad_before, pad_after, max_gap, min_scene, frame_skip = 0.4, 0.4, 0.8, 0.5, 8
-        elif idx == 2 or "cinematic" in preset_str or "kinow" in preset_str:
-            pad_before, pad_after, max_gap, min_scene, frame_skip = 2.0, 2.0, 2.5, 2.0, 15
-        elif idx == 3 or "draft" in preset_str or "szkic" in preset_str or "skan" in preset_str:
-            pad_before, pad_after, max_gap, min_scene, frame_skip = 1.0, 1.0, 1.5, 1.0, 24
-        else:
-            self.apply_auto_tune()
-            return
+    def _set_busy(self, busy: bool):
+        """Locks everything that would start a second job and shows the cancel button while one is running."""
+        for button in (self.btn_generate, self.btn_main_load_scan, self.btn_load_scan, self.btn_render):
+            button.setEnabled(not busy)
+        self.btn_cancel.setVisible(busy)
+        self.btn_cancel.setEnabled(busy)
+        if not busy:
+            self.btn_generate.setText(self._button_text("generate"))
+            self.btn_render.setText(self._button_text("btn_render"))
+            self._release_sleep_lock()
 
-        self.input_pad_before.setText(str(pad_before))
-        self.input_pad_after.setText(str(pad_after))
-        self.input_max_gap.setText(str(max_gap))
-        self.input_min_scene.setText(str(min_scene))
-        self.input_frame_skip.setText(str(frame_skip))
-        self.save_current_settings()
-        self.lbl_eta.setText(f"Applied Preset: {preset}")
+    def cancel_current_job(self):
+        self.is_batch_running = False
+        self.btn_cancel.setEnabled(False)
+        self.lbl_eta.setText(self._tr("status_cancelling", "Cancelling..."))
+        running = [w for w in (self.scan_worker, self.render_worker) if w and w.isRunning()]
+        for worker in running:
+            worker.cancel()
+        if not running:
+            self._on_cancelled()
+
+    @Slot()
+    def _on_cancelled(self):
+        self._set_busy(False)
+        self._restore_batch_selection()
+        self.progress_bar.setValue(0)
+        self.lbl_episode_badge.setVisible(False)
+        self.episode_progress_bar.setVisible(False)
+        self.lbl_eta.setText(self._tr("status_cancelled", "Cancelled"))
+
+    def start_processing(self):
+        """Main button: one scenepack from everything selected, or a separate one per episode."""
+        if self.radio_batch_separate.isChecked() and len(self.batch_queue_files) > 1:
+            self.start_batch_processing()
+        else:
+            self.start_scan()
+
+    def _character_name(self) -> str:
+        return Path(self.image_path_str.split(";")[0].strip()).stem if self.image_path_str else ""
 
     def start_scan(self):
         valid_paths = self.get_input_video_paths()
@@ -2719,11 +2745,8 @@ class FocusApp(QMainWindow):
 
         if (self.is_batch_running or len(valid_paths) > 1) and not self.output_path_str:
             v_name = valid_paths[0].stem if len(valid_paths) == 1 else "Master_MultiVideo"
-            out_dir = Path.home() / "Desktop"
-            first_img = self.image_path_str.split(";")[0].strip() if self.image_path_str else ""
-            char_name = Path(first_img).stem if first_img else ""
-            clean_name = generate_scene_standard_filename(v_name, character_name=char_name)
-            self.output_path_str = str(out_dir / clean_name)
+            clean_name = generate_scene_standard_filename(v_name, character_name=self._character_name())
+            self.output_path_str = str(apply_container_extension(Path.home() / "Desktop" / clean_name, self._get_selected_container_format_cli()))
             self.lbl_output_path.setText(Path(self.output_path_str).name)
 
         if not self.has_valid_video_input() or not self.output_path_str:
@@ -2734,45 +2757,36 @@ class FocusApp(QMainWindow):
             return
 
         try:
-            pad_before = max(0.0, float(self.input_pad_before.text() or 2.0))
-            pad_after = max(0.0, float(self.input_pad_after.text() or 2.0))
-            max_gap = max(0.0, float(self.input_max_gap.text() or 1.5))
-            min_scene = max(0.0, float(self.input_min_scene.text() or 1.0))
-            skip = max(1, int(self.input_frame_skip.text() or 15))
-            vad_enabled = self.chk_vad.isChecked()
-            vad_buffer = max(50, int(self.input_vad_buffer.text() or 300))
-            vad_speaker_enabled = self.chk_speaker.isChecked()
-            vad_speaker_threshold = float(self.slider_speaker.value()) / 100.0
-            skip_intro = getattr(self, 'chk_skip_intro', None) and self.chk_skip_intro.isChecked()
-            skip_outro = getattr(self, 'chk_skip_outro', None) and self.chk_skip_outro.isChecked()
-            intro_mode = getattr(self, 'combo_intro_mode', None) and self.combo_intro_mode.currentText()
-            intro_duration = float(getattr(self, 'input_intro_duration', None) and self.input_intro_duration.text() or 90.0)
-            snap_cuts = getattr(self, 'chk_snap_cuts', None) and self.chk_snap_cuts.isChecked()
-            if snap_cuts is None:
-                snap_cuts = True
+            pad_before = max(0.0, self._parse_number(self.input_pad_before.text(), 2.0))
+            pad_after = max(0.0, self._parse_number(self.input_pad_after.text(), 2.0))
+            max_gap = max(0.0, self._parse_number(self.input_max_gap.text(), 1.5))
+            min_scene = max(0.0, self._parse_number(self.input_min_scene.text(), 1.0))
+            skip = max(1, int(self._parse_number(self.input_frame_skip.text(), 15)))
+            vad_buffer = max(50, int(self._parse_number(self.input_vad_buffer.text(), 300)))
+            intro_duration = max(0.0, self._parse_number(self.input_intro_duration.text(), 90.0))
         except ValueError:
             QMessageBox.critical(self, "Invalid Input", "Numeric parameters must be valid numbers.")
             return
 
-        self.btn_generate.setEnabled(False)
+        self._stop_worker(self.thumbnail_worker)
+        self._set_busy(True)
         self.btn_generate.setText(self._tr("scanning_analyzing", "Scanning and Analyzing... (Please Wait)"))
         self.progress_bar.setValue(0)
         self.lbl_eta.setText("Initializing scan...")
         self.review_card.setVisible(False)
         self.table_review.setRowCount(0)
+        self.review_checkboxes = []
 
         self._acquire_sleep_lock("Scanning and Analyzing Video")
-
-        ref_image_to_pass = self.image_path_str if self.image_path_str else self.selected_ref_data
-
         self.scan_worker = ScanWorker(
-            ScenePackGenerator, self.video_path_str, ref_image_to_pass,
+            ScenePackGenerator, self.video_path_str, self.image_path_str or self.selected_ref_data,
             pad_before, pad_after, max_gap, min_scene, skip,
-            vad_enabled, vad_buffer, vad_speaker_enabled, vad_speaker_threshold,
+            self.chk_vad.isChecked(), vad_buffer, self.chk_speaker.isChecked(), float(self.slider_speaker.value()) / 100.0,
             self.current_mode, self.queue_proxy,
-            skip_intro, skip_outro, intro_mode, intro_duration,
-            snap_to_shots=snap_cuts,
-            tolerance=float(self.settings.get("tolerance", 0.6))
+            self.chk_skip_intro.isChecked(), self.chk_skip_outro.isChecked(), self.combo_intro_mode.currentText(), intro_duration,
+            snap_to_shots=self.chk_snap_cuts.isChecked(),
+            tolerance=float(self.settings.get("tolerance", 0.6)),
+            audio_track_index=self.combo_audio_track.currentData() or 0
         )
         self.queue_proxy.put(("log", f"[HARDWARE] {ThreadOptimizer.get_hardware_summary()}"))
         self.scan_worker.start()
@@ -2782,80 +2796,45 @@ class FocusApp(QMainWindow):
             QMessageBox.warning(self, "No Input Video", "Please select valid input video file(s) before rendering!")
             return
 
-        selected_intervals = []
-        for (interval, chk) in self.review_checkboxes:
-            if chk.isChecked():
-                selected_intervals.append(interval)
-
+        selected_intervals = [interval for interval, chk in self.review_checkboxes if chk.isChecked()]
         if not selected_intervals:
             if self.is_batch_running:
                 logging.warning(f"Batch item {self.current_batch_index + 1}: No clips selected for render.")
-                self.current_batch_index += 1
-                QTimer.singleShot(500, self._process_next_batch_item)
-                return
+                self._advance_batch()
             else:
                 QMessageBox.warning(self, "No Clips Selected", "Please select at least one clip in the table to render.")
-                return
+            return
 
         if not self.output_path_str:
-            valid_paths = self.get_input_video_paths()
-            v_stem = valid_paths[0].stem if valid_paths else "scenepack"
-            first_img = self.image_path_str.split(";")[0].strip() if self.image_path_str else ""
-            char_name = Path(first_img).stem if first_img else ""
-            default_name = generate_scene_standard_filename(v_stem, character_name=char_name)
-            target_ext = self._get_selected_container_format_cli()
-            default_name = str(Path(default_name).with_suffix(f".{target_ext}"))
-            default_dir = valid_paths[0].parent if valid_paths else Path.home() / "Desktop"
-            filter_str = f"Video Files (*.{target_ext});;MP4 Video (*.mp4);;QuickTime MOV (*.mov);;Matroska Video (*.mkv);;All Files (*.*)"
-            path, _ = QFileDialog.getSaveFileName(self, "Select Save Location", str(default_dir / default_name), filter_str)
-            if path:
-                if not any(path.lower().endswith(ext) for ext in [".mp4", ".mov", ".mkv"]):
-                    path += f".{target_ext}"
-                self.output_path_str = path
-                self.lbl_output_path.setText(Path(path).name)
-            else:
+            self.select_output()
+            if not self.output_path_str:
                 QMessageBox.warning(self, "No Save Location", "Please select an output save file location before rendering.")
                 return
 
-        self.btn_render.setEnabled(False)
+        self._stop_worker(self.thumbnail_worker)
+        self._set_busy(True)
         self.btn_render.setText("Rendering Clips...")
         self.progress_bar.setValue(0)
         self.lbl_eta.setText("Extracting and concatenating clips...")
 
-        idx_aspect = self.combo_aspect.currentIndex()
-        if idx_aspect == 1:
-            aspect_canonical = "9:16 Vertical (Auto-Track)"
-        elif idx_aspect == 2:
-            aspect_canonical = "9:16 Blurred Background"
-        else:
-            aspect_canonical = "16:9 Original"
-        
         audio_track_idx = self.combo_audio_track.currentData()
-        if audio_track_idx is None:
-            audio_track_idx = 0
-
         self._acquire_sleep_lock("Rendering Video Clips")
-        generator_inst = getattr(self.scan_worker, "generator_instance", None) if self.scan_worker else ScenePackGenerator(log_queue=self.queue_proxy, mode=self.current_mode)
-        export_quality = self.combo_export_quality.currentText()
-        video_codec = self._get_selected_video_codec_cli()
-        container_format = self._get_selected_container_format_cli()
-        export_clips_folder = self.chk_export_clips_folder.isChecked() if hasattr(self, 'chk_export_clips_folder') else False
-        auto_crop_black_bars = self.chk_auto_crop.isChecked() if hasattr(self, 'chk_auto_crop') else True
-        export_timeline_xml = self.chk_export_xml.isChecked() if hasattr(self, 'chk_export_xml') else True
-        audio_normalize = self.chk_audio_normalize.isChecked() if hasattr(self, 'chk_audio_normalize') else False
-        deinterlace = self.chk_deinterlace.isChecked() if hasattr(self, 'chk_deinterlace') else False
+        # Reuse the scan's generator for its caches, but never one that was cancelled
+        generator_inst = self.scan_worker.generator_instance if self.scan_worker else None
+        if generator_inst is None or generator_inst.is_cancelled:
+            generator_inst = ScenePackGenerator(log_queue=self.queue_proxy, mode=self.current_mode)
         self.render_worker = RenderWorker(
             generator_inst, self.video_path_str, selected_intervals,
-            self.output_path_str, aspect_canonical, self.queue_proxy,
-            audio_track_index=audio_track_idx,
-            export_quality=export_quality,
-            video_codec=video_codec,
-            container_format=container_format,
-            export_clips_folder=export_clips_folder,
-            auto_crop_black_bars=auto_crop_black_bars,
-            export_timeline_xml=export_timeline_xml,
-            audio_normalize=audio_normalize,
-            deinterlace=deinterlace
+            self.output_path_str, self.ASPECT_NAMES[max(0, self.combo_aspect.currentIndex())], self.queue_proxy,
+            audio_track_index=0 if audio_track_idx is None else audio_track_idx,
+            export_quality=self.combo_export_quality.currentText(),
+            video_codec=self._get_selected_video_codec_cli(),
+            container_format=self._get_selected_container_format_cli(),
+            export_clips_folder=self.chk_export_clips_folder.isChecked(),
+            auto_crop_black_bars=self.chk_auto_crop.isChecked(),
+            export_timeline_xml=self.chk_export_xml.isChecked(),
+            audio_normalize=self.chk_audio_normalize.isChecked(),
+            deinterlace=self.chk_deinterlace.isChecked()
         )
         self.queue_proxy.put(("log", f"[HARDWARE] {ThreadOptimizer.get_hardware_summary()}"))
         self.render_worker.start()
@@ -2889,12 +2868,17 @@ class FocusApp(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(valid_paths[0])))
 
     # --- SIGNAL SLOTS ---
-    @Slot(str)
     def _on_log_msg(self, msg: str):
-        self.txt_log.append(msg)
-        # Auto scroll to bottom
-        scrollbar = self.txt_log.verticalScrollBar()
-        scrollbar.setValue(scrollbar.maximum())
+        self.log_lines.append(msg)
+        if self.input_log_filter.text().strip().lower() in msg.lower():
+            self.txt_log.append(msg)
+            scrollbar = self.txt_log.verticalScrollBar()
+            scrollbar.setValue(scrollbar.maximum())
+
+    def _apply_log_filter(self, *_):
+        needle = self.input_log_filter.text().strip().lower()
+        self.txt_log.setPlainText("\n".join(line for line in self.log_lines if needle in line.lower()))
+        self.txt_log.verticalScrollBar().setValue(self.txt_log.verticalScrollBar().maximum())
 
     @Slot(float, str)
     def _on_progress_update(self, val: float, status: str):
@@ -2920,15 +2904,19 @@ class FocusApp(QMainWindow):
         self.lbl_gal_status.setText(status)
 
     def _animate_progress(self, bar: QProgressBar, target_val: int):
-        cur = bar.value()
-        if abs(cur - target_val) < 3:
+        # One reusable animation per bar: a new one for every update piled up by the thousand
+        anim = self.progress_animations.get(bar)
+        if anim is None:
+            anim = QPropertyAnimation(bar, b"value", self)
+            anim.setDuration(220)
+            anim.setEasingCurve(QEasingCurve.OutQuad)
+            self.progress_animations[bar] = anim
+        anim.stop()
+        if abs(bar.value() - target_val) < 3:
             bar.setValue(target_val)
             return
-        anim = QPropertyAnimation(bar, b"value", self)
-        anim.setDuration(220)
-        anim.setStartValue(cur)
+        anim.setStartValue(bar.value())
         anim.setEndValue(target_val)
-        anim.setEasingCurve(QEasingCurve.OutQuad)
         anim.start()
 
     def _refresh_custom_presets_combo(self):
@@ -2948,57 +2936,54 @@ class FocusApp(QMainWindow):
         self.combo_custom_presets.blockSignals(False)
 
     def _on_custom_preset_selected(self, index: int):
-        if not hasattr(self, 'combo_custom_presets') or index <= 0:
+        if index <= 0:
             return
-        data = self.combo_custom_presets.currentData()
-        if not data:
+        data = str(self.combo_custom_presets.currentData() or "")
+        if data.startswith("builtin:"):
+            self._apply_smart_preset(data.split(":", 1)[1])
             return
-        if str(data).startswith("builtin:"):
-            ptype = str(data).split(":", 1)[1]
-            self._apply_smart_preset(ptype)
-        elif str(data).startswith("custom:"):
-            pname = str(data).split(":", 1)[1]
-            presets = PresetManager.load_presets()
-            pdata = presets.get(pname)
-            if pdata:
-                if "pad_before" in pdata: self.input_pad_before.setText(str(pdata["pad_before"]))
-                if "pad_after" in pdata: self.input_pad_after.setText(str(pdata["pad_after"]))
-                if "max_gap" in pdata: self.input_max_gap.setText(str(pdata["max_gap"]))
-                if "min_scene" in pdata: self.input_min_scene.setText(str(pdata["min_scene"]))
-                if "frame_skip" in pdata: self.input_frame_skip.setText(str(pdata["frame_skip"]))
-                if "aspect" in pdata and hasattr(self, 'combo_aspect'):
-                    idx = self.combo_aspect.findText(pdata["aspect"])
-                    if idx >= 0: self.combo_aspect.setCurrentIndex(idx)
-                if "quality" in pdata and hasattr(self, 'combo_export_quality'):
-                    idx = self.combo_export_quality.findText(pdata["quality"])
-                    if idx >= 0: self.combo_export_quality.setCurrentIndex(idx)
-                if "vad_enabled" in pdata and hasattr(self, 'chk_vad'):
-                    self.chk_vad.setChecked(bool(pdata["vad_enabled"]))
-                if "vad_buffer" in pdata and hasattr(self, 'input_vad_buffer'):
-                    self.input_vad_buffer.setText(str(pdata["vad_buffer"]))
-                if "vad_speaker" in pdata and hasattr(self, 'chk_speaker'):
-                    self.chk_speaker.setChecked(bool(pdata["vad_speaker"]))
-                if "vad_threshold" in pdata and hasattr(self, 'slider_speaker'):
-                    self.slider_speaker.setValue(int(pdata["vad_threshold"]))
-                if "skip_intro" in pdata and hasattr(self, 'chk_skip_intro'):
-                    self.chk_skip_intro.setChecked(bool(pdata["skip_intro"]))
-                if "skip_outro" in pdata and hasattr(self, 'chk_skip_outro'):
-                    self.chk_skip_outro.setChecked(bool(pdata["skip_outro"]))
-                if "intro_mode" in pdata and hasattr(self, 'combo_intro_mode'):
-                    idx = self.combo_intro_mode.findText(pdata["intro_mode"])
-                    if idx >= 0: self.combo_intro_mode.setCurrentIndex(idx)
-                if "intro_dur" in pdata and hasattr(self, 'input_intro_duration'):
-                    self.input_intro_duration.setText(str(pdata["intro_dur"]))
-                if "video_codec" in pdata and hasattr(self, 'combo_video_codec'):
-                    idx = self.combo_video_codec.findText(pdata["video_codec"])
-                    if idx >= 0: self.combo_video_codec.setCurrentIndex(idx)
-                if "container_format" in pdata and hasattr(self, 'combo_container'):
-                    idx = self.combo_container.findText(pdata["container_format"])
-                    if idx >= 0: self.combo_container.setCurrentIndex(idx)
-                if "auto_render" in pdata and hasattr(self, 'chk_auto_render'):
-                    self.chk_auto_render.setChecked(bool(pdata["auto_render"]))
-                self.save_current_settings()
-                self.toast.show_toast(f"Applied Preset: 👤 {pname}", "👤")
+        if not data.startswith("custom:"):
+            return
+        pname = data.split(":", 1)[1]
+        preset = PresetManager.load_presets().get(pname)
+        if not preset:
+            return
+
+        for key, field in {
+            "pad_before": self.input_pad_before, "pad_after": self.input_pad_after, "max_gap": self.input_max_gap,
+            "min_scene": self.input_min_scene, "frame_skip": self.input_frame_skip,
+            "vad_buffer": self.input_vad_buffer, "intro_dur": self.input_intro_duration
+        }.items():
+            if key in preset:
+                field.setText(str(preset[key]))
+        for key, box in self._preset_checkboxes().items():
+            if key in preset:
+                box.setChecked(bool(preset[key]))
+        for key, combo in {
+            "quality": self.combo_export_quality, "intro_mode": self.combo_intro_mode,
+            "video_codec": self.combo_video_codec, "container_format": self.combo_container
+        }.items():
+            position = combo.findText(str(preset.get(key, "")))
+            if position >= 0:
+                combo.setCurrentIndex(position)
+        if "aspect" in preset:
+            self.combo_aspect.setCurrentIndex(self._aspect_index(preset["aspect"]))
+        if "vad_threshold" in preset:
+            threshold = float(preset["vad_threshold"])
+            self.slider_speaker.setValue(round(threshold if threshold > 1 else threshold * 100))
+        self._mark_tuning_as_custom()
+        self.save_current_settings()
+        self.toast.show_toast(f"Applied Preset: 👤 {pname}", "👤")
+
+    def _preset_checkboxes(self) -> dict:
+        """Preset keys shared with the native macOS app, and the checkbox each one controls."""
+        return {
+            "vad_enabled": self.chk_vad, "vad_speaker": self.chk_speaker,
+            "skip_intro": self.chk_skip_intro, "skip_outro": self.chk_skip_outro,
+            "auto_render": self.chk_auto_render, "export_clips_folder": self.chk_export_clips_folder,
+            "auto_crop": self.chk_auto_crop, "export_xml": self.chk_export_xml, "snap_cuts": self.chk_snap_cuts,
+            "audio_normalize": self.chk_audio_normalize, "deinterlace": self.chk_deinterlace
+        }
 
     def _save_custom_preset_dialog(self):
         name, ok = QInputDialog.getText(
@@ -3006,34 +2991,39 @@ class FocusApp(QMainWindow):
             self._tr("preset_save_btn", "Save Preset..."),
             self._tr("preset_name_prompt", "Enter a name for this custom preset:")
         )
-        if ok and name and name.strip():
-            clean_name = name.strip()
+        if not (ok and name and name.strip()):
+            return
+        clean_name = name.strip()
+        try:
             preset_data = {
-                "pad_before": self.input_pad_before.text(),
-                "pad_after": self.input_pad_after.text(),
-                "max_gap": self.input_max_gap.text(),
-                "min_scene": self.input_min_scene.text(),
-                "frame_skip": self.input_frame_skip.text(),
-                "aspect": self.combo_aspect.currentText(),
-                "quality": self.combo_export_quality.currentText(),
-                "video_codec": self.combo_video_codec.currentText() if hasattr(self, 'combo_video_codec') else "Auto (Fastest Hardware H.264)",
-                "container_format": self.combo_container.currentText() if hasattr(self, 'combo_container') else "MP4 (.mp4)",
-                "vad_enabled": self.chk_vad.isChecked(),
-                "vad_buffer": self.input_vad_buffer.text(),
-                "vad_speaker": self.chk_speaker.isChecked(),
-                "vad_threshold": self.slider_speaker.value(),
-                "skip_intro": self.chk_skip_intro.isChecked(),
-                "skip_outro": self.chk_skip_outro.isChecked(),
-                "intro_mode": self.combo_intro_mode.currentText(),
-                "intro_dur": self.input_intro_duration.text(),
-                "auto_render": self.chk_auto_render.isChecked() if hasattr(self, 'chk_auto_render') else False,
+                "pad_before": self._parse_number(self.input_pad_before.text(), 2.0),
+                "pad_after": self._parse_number(self.input_pad_after.text(), 2.0),
+                "max_gap": self._parse_number(self.input_max_gap.text(), 1.5),
+                "min_scene": self._parse_number(self.input_min_scene.text(), 1.0),
+                "frame_skip": int(self._parse_number(self.input_frame_skip.text(), 15)),
+                "vad_buffer": int(self._parse_number(self.input_vad_buffer.text(), 300)),
+                "intro_dur": self._parse_number(self.input_intro_duration.text(), 90.0),
             }
-            if PresetManager.save_preset(clean_name, preset_data):
-                self._refresh_custom_presets_combo()
-                idx = self.combo_custom_presets.findData(f"custom:{clean_name}")
-                if idx >= 0:
-                    self.combo_custom_presets.setCurrentIndex(idx)
-                self.toast.show_toast(f"Preset '{clean_name}' saved!", "💾")
+        except ValueError:
+            QMessageBox.critical(self, "Invalid Input", "Numeric parameters must be valid numbers.")
+            return
+        preset_data.update({key: box.isChecked() for key, box in self._preset_checkboxes().items()})
+        preset_data.update({
+            "aspect": self.ASPECT_NAMES[max(0, self.combo_aspect.currentIndex())],
+            "quality": self.combo_export_quality.currentText(),
+            "video_codec": self.combo_video_codec.currentText(),
+            "container_format": self.combo_container.currentText(),
+            "intro_mode": self.combo_intro_mode.currentText(),
+            "vad_threshold": self.slider_speaker.value(),
+        })
+        if PresetManager.save_preset(clean_name, preset_data):
+            self._refresh_custom_presets_combo()
+            self.combo_custom_presets.blockSignals(True)
+            self.combo_custom_presets.setCurrentIndex(max(0, self.combo_custom_presets.findData(f"custom:{clean_name}")))
+            self.combo_custom_presets.blockSignals(False)
+            self.toast.show_toast(f"Preset '{clean_name}' saved!", "💾")
+        else:
+            QMessageBox.critical(self, "Preset", f"Preset '{clean_name}' could not be saved.")
 
     def _delete_custom_preset_dialog(self):
         data = self.combo_custom_presets.currentData()
@@ -3056,141 +3046,93 @@ class FocusApp(QMainWindow):
             chk.setChecked(checked)
 
     def _apply_smart_preset(self, preset_type: str):
-        if preset_type == "tiktok":
-            self.combo_aspect.setCurrentText("9:16 Vertical")
-            self.input_pad_before.setText("1.5")
-            self.input_pad_after.setText("1.5")
-            self.input_min_scene.setText("1.0")
-            self.input_frame_skip.setText("12")
-            self.toast.show_toast("Applied Preset: 📱 TikTok / Shorts (9:16 Vertical)", "📱")
-        elif preset_type == "youtube":
-            self.combo_aspect.setCurrentText("16:9 Original")
-            self.input_pad_before.setText("2.0")
-            self.input_pad_after.setText("2.0")
-            self.input_min_scene.setText("1.5")
-            self.input_frame_skip.setText("15")
-            self.toast.show_toast("Applied Preset: 🎬 YouTube Scenepack (16:9)", "🎬")
-        elif preset_type == "draft":
-            self.combo_aspect.setCurrentText("16:9 Original")
-            self.input_pad_before.setText("1.0")
-            self.input_pad_after.setText("1.0")
-            self.input_min_scene.setText("0.8")
-            self.input_frame_skip.setText("30")
-            self.toast.show_toast("Applied Preset: ⚡ Ultra-Fast Draft Scan", "⚡")
+        presets = {
+            # aspect index, padding, shortest scene, scan step
+            "tiktok": (1, "1.5", "1.0", "12", "📱 TikTok / Shorts (9:16 Vertical)", "📱"),
+            "youtube": (0, "2.0", "1.5", "15", "🎬 YouTube Scenepack (16:9)", "🎬"),
+            "draft": (0, "1.0", "0.8", "30", "⚡ Ultra-Fast Draft Scan", "⚡"),
+        }
+        if preset_type not in presets:
+            return
+        aspect, padding, min_scene, step, title, icon = presets[preset_type]
+        self.combo_aspect.setCurrentIndex(aspect)
+        self.input_pad_before.setText(padding)
+        self.input_pad_after.setText(padding)
+        self.input_min_scene.setText(min_scene)
+        self.input_frame_skip.setText(step)
+        self._mark_tuning_as_custom()
         self.save_current_settings()
-
-    def add_batch_videos(self):
-        paths, _ = QFileDialog.getOpenFileNames(
-            self, "Select Multiple Video Files for Batch Queue", "",
-            "Video Files (*.mp4 *.mkv *.mov *.avi *.webm *.flv *.m4v *.ts);;All Files (*.*)"
-        )
-        if paths:
-            self.set_selected_video_files(paths)
+        self.toast.show_toast(f"Applied Preset: {title}", icon)
 
     def clear_batch_queue(self):
-        self.batch_queue_files.clear()
-        if hasattr(self, 'list_batch_queue'):
-            self.list_batch_queue.clear()
+        self.batch_queue_files = []
         self.video_path_str = ""
-        self.lbl_video_path.setText("No video selected")
-        if hasattr(self, 'lbl_batch_status'):
-            self.lbl_batch_status.setText("Batch Queue: Empty")
-        if hasattr(self, 'lbl_episode_badge'):
-            self.lbl_episode_badge.setVisible(False)
-        if hasattr(self, 'episode_progress_bar'):
-            self.episode_progress_bar.setVisible(False)
-        self.combo_audio_track.clear()
-        self.combo_audio_track.addItem("Default Audio Stream (Track 1)", 0)
+        self.lbl_video_path.setText(get_translation(self.current_lang, "no_video"))
+        self.lbl_episode_badge.setVisible(False)
+        self.episode_progress_bar.setVisible(False)
+        self._reset_audio_tracks()
         self.toast.show_toast("Video selection cleared", "🗑️")
 
     def start_batch_processing(self):
         if not self.batch_queue_files:
             QMessageBox.information(self, "Batch Queue Empty", "Please add video files to the batch queue first.")
             return
-        if not hasattr(self, 'image_path_str') or (not self.image_path_str and self.selected_ref_data is None):
+        if not self.image_path_str and self.selected_ref_data is None:
             QMessageBox.warning(self, "Missing Reference Face", "Please select a reference face image before processing the batch queue.")
             return
-        
-        if self.radio_batch_single.isChecked():
-            self.video_path_str = ";".join(self.batch_queue_files)
-            self.start_scan()
-            return
 
-        self.btn_generate.setEnabled(False)
-        self.is_batch_running = True
+        first = Path(self.batch_queue_files[0])
+        self.batch_output_dir = Path(self.output_path_str).parent if self.output_path_str else first.parent
         self.batch_rendered_outputs = []
+        self.batch_failures = []
+        self.is_batch_running = True
         self.current_batch_index = 0
         self._process_next_batch_item()
 
+    def _batch_output_path(self, video: str) -> str:
+        """One file per episode, named after it, so no episode can overwrite another."""
+        ext = self._get_selected_container_format_cli()
+        path = self.batch_output_dir / f"{Path(video).stem}_scenepack.{ext}"
+        copy = 2
+        while str(path) in self.batch_rendered_outputs:
+            path = self.batch_output_dir / f"{Path(video).stem}_scenepack ({copy}).{ext}"
+            copy += 1
+        return str(path)
+
+    def _advance_batch(self):
+        self.current_batch_index += 1
+        QTimer.singleShot(500, self._process_next_batch_item)
+
+    def _restore_batch_selection(self):
+        """Puts the whole selection back after the episodes were processed one at a time."""
+        if self.batch_queue_files:
+            self.video_path_str = ";".join(self.batch_queue_files)
+            self.lbl_video_path.setText(self._describe_videos(self.batch_queue_files))
+
     def _process_next_batch_item(self):
         if not self.is_batch_running:
-            self.btn_generate.setEnabled(True)
             return
-
-        if self.current_batch_index < len(self.batch_queue_files):
+        total = len(self.batch_queue_files)
+        if self.current_batch_index < total:
             v_path = self.batch_queue_files[self.current_batch_index]
             self.video_path_str = v_path
-            self.lbl_video_path.setText(Path(v_path).name)
-            self.lbl_batch_status.setText(f"Processing Batch Item {self.current_batch_index + 1} of {len(self.batch_queue_files)}: {Path(v_path).name}")
-            self.toast.show_toast(f"Batch [{self.current_batch_index + 1}/{len(self.batch_queue_files)}]: Scanning {Path(v_path).name}")
-            
-            # Reset audio tracks for current batch file
-            self.combo_audio_track.clear()
-            self.combo_audio_track.addItem("Default Audio Stream (Track 1)", 0)
-
+            self.output_path_str = self._batch_output_path(v_path)
+            self.lbl_output_path.setText(Path(self.output_path_str).name)
+            self.lbl_video_path.setText(f"🎬 [{self.current_batch_index + 1}/{total}] {Path(v_path).name}")
+            self.toast.show_toast(f"Batch [{self.current_batch_index + 1}/{total}]: Scanning {Path(v_path).name}")
             self.start_scan()
-        else:
-            self.is_batch_running = False
-            self.btn_generate.setEnabled(True)
+            return
 
-            valid_rendered = [p for p in self.batch_rendered_outputs if os.path.exists(p)]
-            
-            if self.radio_batch_single.isChecked():
-                if len(valid_rendered) > 1:
-                    self._concatenate_master_scenepack()
-                elif len(valid_rendered) == 1:
-                    out_dir = Path(self.output_path_str).parent if self.output_path_str else Path.home() / "Desktop"
-                    master_out = out_dir / "Master_Consolidated_Scenepack.mp4"
-                    try:
-                        shutil.copy2(valid_rendered[0], master_out)
-                        self.lbl_batch_status.setText(f"Master Scenepack Created: {master_out.name}")
-                        self.toast.show_toast("Batch Processing Complete!", "Success", 4000)
-                    except Exception as e:
-                        logging.error(f"Copying single master scenepack failed: {e}")
-                        self.lbl_batch_status.setText("Batch Processing Complete!")
-                else:
-                    self.lbl_batch_status.setText("Batch Processing Complete (No clips rendered).")
-                    self.toast.show_toast("Batch ended with 0 clips rendered.", "Warning", 4000)
-            else:
-                self.lbl_batch_status.setText("Batch Processing Complete!")
-                self.toast.show_toast(f"Batch complete: Rendered {len(valid_rendered)} file(s).", "Success", 4000)
-
-    def _concatenate_master_scenepack(self):
-        try:
-            out_dir = Path(self.output_path_str).parent if self.output_path_str else Path.home() / "Desktop"
-            master_out = out_dir / "Master_Consolidated_Scenepack.mp4"
-            valid_paths = [Path(p) for p in self.batch_rendered_outputs if os.path.exists(p)]
-            if valid_paths:
-                self.lbl_batch_status.setText("Creating Master Scenepack in background...")
-                self.master_concat_worker = MasterConcatWorker(sg_engine, valid_paths, master_out, self.queue_proxy)
-                self.master_concat_worker.start()
-            else:
-                self.btn_generate.setEnabled(True)
-                QMessageBox.warning(self, "Master Scenepack Error", "No valid rendered outputs found to concatenate. Make sure you have successfully rendered clips first.")
-        except Exception as e:
-            self.btn_generate.setEnabled(True)
-            logging.error(f"Master concatenation failed: {e}")
-
-    @Slot(str)
-    def _on_master_concat_complete(self, master_out: str):
-        self.btn_generate.setEnabled(True)
-        if master_out:
-            master_out_path = Path(master_out)
-            self.lbl_batch_status.setText(f"Master Scenepack Created: {master_out_path.name}")
-            self.toast.show_toast(f"Master Scenepack Created: {master_out_path.name}", duration_ms=4000)
-            QMessageBox.information(self, "Master Scenepack Complete", f"Consolidated Master Scenepack saved to:\n{master_out_path}")
-        else:
-            self.lbl_batch_status.setText("Master Scenepack Creation Failed.")
+        self.is_batch_running = False
+        self._set_busy(False)
+        self._restore_batch_selection()
+        self.finished_outputs.update(self.batch_rendered_outputs)
+        summary = f"Batch complete: rendered {len(self.batch_rendered_outputs)} of {total} episode(s)."
+        if self.batch_failures:
+            summary += "\n\nNot rendered:\n" + "\n".join(f"• {Path(v).name}: {reason}" for v, reason in self.batch_failures)
+        self.lbl_eta.setText(summary.splitlines()[0])
+        logging.info(summary)
+        QMessageBox.information(self, "Batch", summary)
 
     @Slot(str)
     def _on_gallery_status(self, status: str):
@@ -3281,27 +3223,22 @@ class FocusApp(QMainWindow):
         self.lbl_eta.setText(msg)
         QMessageBox.information(self, "Character Selected", msg)
 
-    @Slot(list, list)
     def _on_show_review_checklist(self, intervals: list, thumbnails: list):
-        if hasattr(self, 'lbl_episode_badge'):
-            self.lbl_episode_badge.setVisible(False)
-        if hasattr(self, 'episode_progress_bar'):
-            self.episode_progress_bar.setVisible(False)
+        self.lbl_episode_badge.setVisible(False)
+        self.episode_progress_bar.setVisible(False)
 
         self.scanned_intervals = intervals
         self.review_checkboxes = []
+        self.table_review.setRowCount(0)
         self.table_review.setRowCount(len(intervals))
-        self.table_review.setRowHeight(0, 95)
 
         for idx, item in enumerate(intervals):
             if len(item) >= 4 and isinstance(item[0], (str, Path)):
                 v_src = str(item[0])
                 start, end = float(item[1]), float(item[2])
-                avg_x = float(item[3])
             else:
                 v_src = self.video_path_str
                 start, end = float(item[0]), float(item[1])
-                avg_x = float(item[2]) if len(item) > 2 else 0.5
 
             self.table_review.setRowHeight(idx, 95)
 
@@ -3320,29 +3257,18 @@ class FocusApp(QMainWindow):
             thumb_label = QLabel()
             thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             if idx < len(thumbnails) and thumbnails[idx] is not None:
-                pil_img = thumbnails[idx]
-                data = pil_img.convert("RGBA").tobytes("raw", "RGBA")
-                qimg = QImage(data, pil_img.width, pil_img.height, QImage.Format.Format_RGBA8888).copy()
-                pixmap = QPixmap.fromImage(qimg)
-                thumb_label.setPixmap(pixmap)
+                thumb_label.setPixmap(self._pil_to_pixmap(thumbnails[idx]))
             else:
                 thumb_label.setText("No Thumb")
             self.table_review.setCellWidget(idx, 1, thumb_label)
 
             # Col 2, 3, 4: Times
-            item_start = QTableWidgetItem(f"{start:.2f}s")
-            item_start.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            if len(item) >= 4:
-                item_start.setToolTip(f"Source File: {Path(v_src).name}")
-            self.table_review.setItem(idx, 2, item_start)
-
-            item_end = QTableWidgetItem(f"{end:.2f}s")
-            item_end.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.table_review.setItem(idx, 3, item_end)
-
-            item_dur = QTableWidgetItem(f"{end - start:.2f}s")
-            item_dur.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.table_review.setItem(idx, 4, item_dur)
+            for column, text in ((2, f"{start:.2f}s"), (3, f"{end:.2f}s"), (4, f"{end - start:.2f}s")):
+                cell = QTableWidgetItem(text)
+                cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if column == 2:
+                    cell.setToolTip(f"Source File: {Path(v_src).name}")
+                self.table_review.setItem(idx, column, cell)
 
             # Col 5: Mini-Preview Button
             btn_prev = QPushButton("▶️ Preview")
@@ -3351,34 +3277,15 @@ class FocusApp(QMainWindow):
             self.table_review.setCellWidget(idx, 5, btn_prev)
 
         self.review_card.setVisible(True)
-        self.btn_generate.setEnabled(True)
-        self.btn_generate.setText(get_translation(self.current_lang, "generate"))
         self.lbl_eta.setText(f"Scan complete! Review {len(intervals)} clip(s) below and click Render.")
 
         if self.is_batch_running:
-            if not intervals:
-                self._release_sleep_lock()
-                logging.info(f"Batch item {self.current_batch_index + 1} yielded 0 clips. Skipping to next batch item...")
-                self.lbl_batch_status.setText(f"Item {self.current_batch_index + 1} yielded 0 clips. Moving to next...")
-                self.toast.show_toast(f"No clips found in item {self.current_batch_index + 1}, skipping...", "Info", 3000)
-                self.current_batch_index += 1
-                QTimer.singleShot(500, self._process_next_batch_item)
-                return
-
-            out_dir = Path(self.output_path_str).parent if self.output_path_str else Path.home() / "Desktop"
-            v_name = Path(self.video_path_str).stem
-            first_img = self.image_path_str.split(";")[0].strip() if self.image_path_str else ""
-            char_name = Path(first_img).stem if first_img else ""
-            clean_name = generate_scene_standard_filename(v_name, character_name=char_name)
-            auto_out_path = out_dir / clean_name
-            self.output_path_str = str(auto_out_path)
-            self.lbl_output_path.setText(auto_out_path.name)
-            QTimer.singleShot(800, self.start_render)
-        elif getattr(self, 'chk_auto_render', None) and self.chk_auto_render.isChecked() and intervals:
+            QTimer.singleShot(500, self.start_render)
+            return
+        self._set_busy(False)
+        if self.sender() is self.queue_proxy and self.chk_auto_render.isChecked() and intervals:
             self.toast.show_toast("Auto-render enabled: rendering all detected clips...", "⚡", 2500)
             QTimer.singleShot(600, self.start_render)
-        else:
-            self._release_sleep_lock()
 
     def _open_mini_preview(self, start_sec: float, end_sec: float, src_video: Optional[str] = None):
         target_video = src_video if src_video and os.path.exists(src_video) else self.video_path_str
@@ -3395,109 +3302,65 @@ class FocusApp(QMainWindow):
             f"Python: {sys.version}\n"
             f"CPU Cores: {os.cpu_count()}\n"
             f"Log Console Output:\n"
-            f"{self.txt_log.toPlainText()}\n"
+            + "\n".join(self.log_lines) + "\n"
         )
-        clipboard = QApplication.clipboard()
-        clipboard.setText(diag_text)
-        if hasattr(self, 'toast'):
-            self.toast.show_toast("Diagnostics copied to clipboard!", "📋")
+        QApplication.clipboard().setText(diag_text)
+        self.toast.show_toast("Diagnostics copied to clipboard!", "📋")
 
-    @Slot(str)
     def _on_render_complete(self, out_path: str):
-        self._release_sleep_lock()
-        self.btn_render.setEnabled(True)
-        self.btn_render.setText(get_translation(self.current_lang, "btn_render"))
         self.progress_bar.setValue(1000)
-        hw_enc = SystemTelemetry.get_hardware_encoders()
-        has_gpu = hw_enc and "None" not in hw_enc
-        gpu_badge = (
-            f"\n\n⚡ Akceleracja Sprzętowa GPU: Aktywna ({hw_enc})"
-            if (self.current_lang == "Polski" and has_gpu)
-            else (f"\n\n⚡ GPU Hardware Acceleration: Active ({hw_enc})" if has_gpu else "")
-        )
-        gpu_eta_suffix = f" (GPU: {hw_enc})" if has_gpu else ""
-        self.lbl_eta.setText(f"Rendering complete! Saved to: {Path(out_path).name}{gpu_eta_suffix}")
+        self.output_path_str = out_path
+        self.lbl_output_path.setText(Path(out_path).name)
+        self.finished_outputs.add(out_path)
+        self.lbl_eta.setText(f"Rendering complete! Saved to: {Path(out_path).name}")
         if self.settings.get("play_sound", True):
             QApplication.beep()
-        if not self.is_batch_running:
-            title = "Sukces" if self.current_lang == "Polski" else "Success"
-            msg = (
-                f"Scenepack został pomyślnie wyrenderowany i zapisany do:\n{out_path}{gpu_badge}"
-                if self.current_lang == "Polski"
-                else f"Scenepack successfully rendered and saved to:\n{out_path}{gpu_badge}"
-            )
-            QMessageBox.information(self, title, msg)
-        else:
-            if hasattr(self, 'batch_rendered_outputs'):
-                self.batch_rendered_outputs.append(out_path)
-            self.current_batch_index += 1
-            QTimer.singleShot(1000, self._process_next_batch_item)
-
-    @Slot(str)
-    def _on_error_msg(self, err: str):
-        self._release_sleep_lock()
-        self.btn_generate.setEnabled(True)
-        self.btn_generate.setText(get_translation(self.current_lang, "generate"))
-        self.btn_render.setEnabled(True)
-        self.btn_render.setText(get_translation(self.current_lang, "btn_render"))
-
         if self.is_batch_running:
+            self.batch_rendered_outputs.append(out_path)
+            self._advance_batch()
+            return
+        self._set_busy(False)
+        if self.current_lang == "Polski":
+            QMessageBox.information(self, "Sukces", f"Scenepack został pomyślnie wyrenderowany i zapisany do:\n{out_path}")
+        else:
+            QMessageBox.information(self, "Success", f"Scenepack successfully rendered and saved to:\n{out_path}")
+
+    def _on_error_msg(self, err: str):
+        if self.is_batch_running:
+            video = self.batch_queue_files[self.current_batch_index]
             logging.error(f"Batch processing error on item {self.current_batch_index + 1}: {err}")
-            self.lbl_batch_status.setText(f"Error on item {self.current_batch_index + 1}. Continuing batch...")
-            self.toast.show_toast(f"Batch item {self.current_batch_index + 1} failed, skipping...", "Error", 4000)
-            self.current_batch_index += 1
-            QTimer.singleShot(1000, self._process_next_batch_item)
+            self.batch_failures.append((video, err))
+            self.toast.show_toast(f"Batch item {self.current_batch_index + 1} failed, skipping...", "⚠️", 4000)
+            self._advance_batch()
             return
 
+        self._set_busy(False)
         log_dir = get_app_dir()
-        log_path = log_dir / "focus_debug.log"
-        
         msg_box = QMessageBox(self)
         msg_box.setIcon(QMessageBox.Icon.Critical)
         msg_box.setWindowTitle("Execution Error")
-        msg_box.setText(f"An error occurred during processing:\n{err}\n\nDetailed diagnostic log saved to:\n{log_path}")
+        msg_box.setText(f"An error occurred during processing:\n{err}\n\nDetailed diagnostic log saved to:\n{log_dir / 'focus_debug.log'}")
         btn_open = msg_box.addButton("Open Log Folder", QMessageBox.ButtonRole.ActionRole)
         msg_box.addButton(QMessageBox.StandardButton.Ok)
         msg_box.exec()
-        
         if msg_box.clickedButton() == btn_open:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_dir)))
 
-    @Slot()
-    def _on_reset_buttons(self):
-        self._release_sleep_lock()
-        self.btn_generate.setEnabled(True)
-        self.btn_generate.setText(get_translation(self.current_lang, "generate"))
-        self.btn_render.setEnabled(True)
-        self.btn_render.setText(get_translation(self.current_lang, "btn_render"))
-
     def closeEvent(self, event):
         logging.info("Shutting down Focus GUI...")
+        self.is_batch_running = False
         self._release_sleep_lock()
         self.save_current_settings()
-        workers = [
-            getattr(self, 'gallery_worker', None),
-            getattr(self, 'scan_worker', None),
-            getattr(self, 'render_worker', None),
-            getattr(self, 'audio_worker', None),
-            getattr(self, 'master_concat_worker', None)
-        ]
-        for w in workers:
-            if w and w.isRunning():
-                if hasattr(w, 'cancel'):
-                    try:
-                        w.cancel()
-                    except Exception:
-                        pass
-                w.quit()
-                w.wait(1500)
-
-        try:
-            gen = ScenePackGenerator()
-            gen.terminate_all_subprocesses()
-        except Exception:
-            pass
-        gc.collect()
+        workers = [self.gallery_worker, self.scan_worker, self.render_worker, self.audio_worker, self.thumbnail_worker, *self.retired_workers]
+        # Cancel everything first, then wait: a thread that outlives its object aborts the whole process
+        for worker in workers:
+            if worker and worker.isRunning():
+                worker.cancel()
+        for worker in workers:
+            if worker and worker.isRunning():
+                worker.wait(10000)
+        # The window can outlive this call (tests, macOS); stop feeding log lines to it
+        logging.getLogger().removeHandler(self.log_handler)
         event.accept()
 
 class FocusSplashScreen(QSplashScreen):
