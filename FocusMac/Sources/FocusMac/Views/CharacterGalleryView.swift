@@ -75,6 +75,21 @@ public struct CharacterGalleryView: View {
                 .padding(.horizontal, 4)
             }
 
+            if !appState.savedCharacters.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(appState.localized("saved_characters"))
+                        .font(.system(size: 13, weight: .bold))
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(appState.savedCharacters) { character in
+                                SavedCharacterCard(appState: appState, character: character)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 4)
+            }
+
             if appState.galleryProfiles.isEmpty {
                 VStack(spacing: 12) {
                     Spacer()
@@ -94,7 +109,7 @@ public struct CharacterGalleryView: View {
                 ScrollView {
                     LazyVGrid(columns: columns, spacing: 14) {
                         ForEach(appState.galleryProfiles) { profile in
-                            CharacterCard(profile: profile, accentColor: appState.accentColor) {
+                            CharacterCard(appState: appState, profile: profile, accentColor: appState.accentColor) {
                                 appState.selectedCharacterProfile = profile
                                 appState.referenceImageURL = nil
                                 appState.currentTab = .generator
@@ -110,7 +125,61 @@ public struct CharacterGalleryView: View {
     }
 }
 
+/// Asks for a name and stores the picture as a character for later episodes.
+struct SaveCharacterButton: View {
+    @ObservedObject var appState: AppState
+    let image: URL
+    @State private var isNaming = false
+    @State private var name = ""
+
+    var body: some View {
+        Button(appState.localized("save_character")) {
+            name = ""
+            isNaming = true
+        }
+        .buttonStyle(.bordered)
+        .help(appState.localized("save_character_help"))
+        .alert(appState.localized("save_character"), isPresented: $isNaming) {
+            TextField(appState.localized("character_name"), text: $name)
+            Button("OK") { appState.saveCharacter(name: name, image: image) }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+}
+
+struct SavedCharacterCard: View {
+    @ObservedObject var appState: AppState
+    let character: SavedCharacter
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Button {
+                appState.useCharacter(character)
+            } label: {
+                Group {
+                    if let picture = NSImage(contentsOf: character.image) {
+                        Image(nsImage: picture).resizable().aspectRatio(contentMode: .fill)
+                    } else {
+                        Image(systemName: "person.fill").foregroundColor(.secondary)
+                    }
+                }
+                .frame(width: 72, height: 72)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+            Text(character.name)
+                .font(.system(size: 11, weight: .semibold))
+                .lineLimit(1)
+                .frame(maxWidth: 84)
+        }
+        .contextMenu {
+            Button(appState.localized("remove"), role: .destructive) { appState.deleteCharacter(character) }
+        }
+    }
+}
+
 struct CharacterCard: View {
+    @ObservedObject var appState: AppState
     let profile: CharacterProfile
     let accentColor: Color
     let onSelect: () -> Void
@@ -144,6 +213,9 @@ struct CharacterCard: View {
                 .buttonStyle(.borderedProminent)
                 .tint(accentColor)
                 .controlSize(.small)
+
+                SaveCharacterButton(appState: appState, image: URL(fileURLWithPath: profile.cropPath))
+                    .controlSize(.small)
             }
             .frame(maxWidth: .infinity)
         }

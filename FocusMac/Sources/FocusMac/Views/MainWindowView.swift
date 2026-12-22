@@ -44,7 +44,9 @@ public struct MainWindowView: View {
         .sheet(item: $appState.previewClip) { clip in
             // Every clip knows its own episode; the first selected video is only the fallback for old scan files
             let source = clip.source.isEmpty ? appState.selectedVideoURLs.first : URL(fileURLWithPath: clip.source)
-            NativeVideoPlayerView(clip: clip, videoURL: source, audioTrack: appState.settings.audioTrackIndex) {
+            NativeVideoPlayerView(clip: clip, videoURL: source, audioTrack: appState.settings.audioTrackIndex, labels: appState.localized) { start, end in
+                appState.trimClip(clip.id, start: start, end: end)
+            } onDismiss: {
                 appState.previewClip = nil
             }
         }

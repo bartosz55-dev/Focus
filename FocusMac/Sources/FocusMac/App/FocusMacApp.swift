@@ -58,7 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let alert = NSAlert()
         let polish = UserDefaults.standard.string(forKey: "currentLanguage") == "Polski"
         alert.messageText = polish ? "Focus nadal pracuje" : "Focus is still working"
-        alert.informativeText = polish ? "Zamknięcie aplikacji przerwie bieżące skanowanie lub render." : "Quitting stops the current scan or render."
+        alert.informativeText = polish ? "Zamknięcie aplikacji przerwie pracę. Gotowe klipy renderu zostaną zachowane i później można go dokończyć." : "Quitting stops the current work. Finished clips of a render are kept, so you can complete it later."
         alert.addButton(withTitle: polish ? "Pracuj dalej" : "Keep Working")
         alert.addButton(withTitle: polish ? "Przerwij i zamknij" : "Stop and Quit")
         guard alert.runModal() == .alertFirstButtonReturn else { return .terminateNow }
@@ -71,7 +71,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        ProcessBridge.terminateCurrentProcess()
+        ProcessBridge.terminateCurrentProcess(keepingClips: true)
         SleepManager.shared.allowSleep()
     }
 }

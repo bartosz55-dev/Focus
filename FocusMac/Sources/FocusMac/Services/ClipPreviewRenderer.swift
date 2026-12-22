@@ -12,7 +12,7 @@ public final class ClipPreviewRenderer: @unchecked Sendable {
         process.executableURL = URL(fileURLWithPath: ffmpeg)
         process.arguments = [
             "-v", "error", "-y",
-            "-ss", String(max(0, start)), "-t", String(min(60, max(0.2, duration))), "-i", source.path,
+            "-ss", String(max(0, start)), "-t", String(min(120, max(0.2, duration))), "-i", source.path,
             "-map", "0:V:0", "-map", "0:a:\(max(0, audioTrack))?",
             "-vf", "scale=-2:'min(720,ih)',format=yuv420p", "-c:v", "h264_videotoolbox", "-b:v", "5M",
             // The source's chapters would stretch the timeline to the length of the episode

@@ -14,8 +14,9 @@ import threading
 import time
 import platform
 import zipfile
-import gzip
+import errno
 import functools
+import hashlib
 import math
 import unicodedata
 from bisect import bisect_left, bisect_right
@@ -134,7 +135,51 @@ def get_app_support_dir() -> Path:
     return Path.home() / ".local" / "share" / "Focus"
 
 
+# FFmpeg for Apple Silicon: GPL without nonfree parts, so it may be passed on. FocusMac/build_standalone_dmg.sh uses the same.
+FFMPEG_MACOS_ARM64_URL = "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1"
+FFMPEG_MACOS_ARM64_SHA256 = {
+    "ffmpeg": "1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1",
+    "ffprobe": "6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd",
+}
+
 SCAN_CHECKPOINT_NAME = "last_scan_checkpoint.json"
+UNFINISHED_RENDER_NAME = "unfinished_render.json"
+
+
+def write_unfinished_render(app_dir: Path, job: dict) -> None:
+    """Remembers a running render, so it can be offered again after a crash or a closed app."""
+    try:
+        app_dir.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(app_dir / UNFINISHED_RENDER_NAME, job)
+    except OSError as e:
+        logging.warning(f"This render could not be recorded for resuming: {e}")
+
+
+def clear_unfinished_render(app_dir: Path) -> None:
+    (app_dir / UNFINISHED_RENDER_NAME).unlink(missing_ok=True)
+
+
+def find_unfinished_render(app_dir: Optional[Path] = None) -> Optional[dict]:
+    """
+    Returns the interrupted render with its number of finished clips ('done') and the source videos that are not
+    reachable now ('missing'), or None when nothing can be resumed.
+    """
+    try:
+        job = json.loads(((app_dir or get_app_support_dir()) / UNFINISHED_RENDER_NAME).read_text(encoding="utf-8"))
+        job["done"] = min(RenderWorkspace.count_finished(Path(job["folder"])), job["total"])
+        job["missing"] = [src for src in dict.fromkeys(clip["source"] for clip in job["clips"]) if not Path(src).exists()]
+        return job if job["done"] > 0 and job["clips"] else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def discard_unfinished_render(app_dir: Optional[Path] = None) -> None:
+    """Deletes the finished clips of an interrupted render."""
+    app_dir = app_dir or get_app_support_dir()
+    job = find_unfinished_render(app_dir)
+    if job and Path(job["folder"]).name.startswith(RenderWorkspace.PREFIX):
+        shutil.rmtree(job["folder"], ignore_errors=True)
+    clear_unfinished_render(app_dir)
 VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".mkv", ".avi", ".webm", ".flv", ".ts"}
 
 
@@ -381,8 +426,9 @@ setup_crash_logger()
 # Initialize OpenCV OpenCL GPU Acceleration
 init_gpu_acceleration()
 
-APP_VERSION = "v2.4.5"
+APP_VERSION = "v2.4.6"
 STUDIO_AUDIO_BITRATE = "320k"
+LIMITED_AUDIO_BITRATE = "192k"  # with a size limit the picture needs the space more
 
 
 def generate_scene_standard_filename(
@@ -484,7 +530,10 @@ def generate_scene_standard_filename(
     filename = " ".join(parts)
     filename = re.sub(r"\s+", " ", filename)
     filename = re.sub(r"\s+-\s+-", " -", filename)
-    return filename
+    # Names of characters are typed by people; what no file system takes must not reach the path
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", filename)
+    stem, ext = os.path.splitext(re.sub(r"\s+", " ", name).strip(" ."))
+    return f"{stem.encode('utf-8')[:200].decode('utf-8', 'ignore').strip(' .') or 'Scenepack'}{ext}"
 
 
 def frames_to_smpte(total_frames: int, fps: float = 24.0) -> str:
@@ -881,6 +930,73 @@ class SleepInhibitor:
                 logging.info("[SleepInhibitor] Windows sleep prevention deactivated.")
         except Exception as e:
             logging.debug(f"[SleepInhibitor] Could not deactivate sleep prevention: {e}")
+
+
+class CharacterLibrary:
+    """
+    Characters saved for later episodes, shared with the native macOS app. Each one is a folder with a portrait,
+    a small description and, when it came from the gallery, the features found in the video.
+    The path of a portrait works wherever a reference image does.
+    """
+    PORTRAIT = "portrait.png"
+
+    @staticmethod
+    def folder() -> Path:
+        return get_app_support_dir() / "characters"
+
+    @classmethod
+    def load(cls) -> List[dict]:
+        """Returns [{'name', 'mode', 'image'}] sorted by name."""
+        found = []
+        for description in cls.folder().glob("*/character.json"):
+            try:
+                data = json.loads(description.read_text(encoding="utf-8"))
+                image = description.with_name(cls.PORTRAIT)
+                if image.is_file():
+                    found.append({"name": str(data["name"]), "mode": str(data.get("mode", "")), "image": str(image)})
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                logging.warning(f"Skipping unreadable character '{description.parent.name}': {e}")
+        return sorted(found, key=lambda c: c["name"].casefold())
+
+    @classmethod
+    def _entry(cls, name: str) -> Path:
+        for description in cls.folder().glob("*/character.json"):
+            try:
+                if json.loads(description.read_text(encoding="utf-8"))["name"].casefold() == name.casefold():
+                    return description.parent
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass
+        plain = re.sub(r"[^a-z0-9]+", "-", unicodedata.normalize("NFKD", name).lower()).strip("-")[:40]
+        return cls.folder() / f"{plain or 'character'}-{hashlib.sha1(name.casefold().encode('utf-8')).hexdigest()[:6]}"
+
+    @classmethod
+    def save(cls, name: str, image: Union[str, Path], mode: str) -> Path:
+        """Stores a copy of the image under this name, replacing an older character of the same name."""
+        name = name.strip()
+        if not name:
+            raise ValueError("A character needs a name.")
+        image = Path(image)
+        with Image.open(image) as photo:
+            portrait = ImageOps.exif_transpose(photo).convert("RGB")
+        portrait.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+        entry = cls._entry(name)
+        entry.mkdir(parents=True, exist_ok=True)
+        target, features = entry / cls.PORTRAIT, image.with_suffix(".npz")
+        if image.resolve() != target.resolve():
+            portrait.save(target)
+            target.with_suffix(".npz").unlink(missing_ok=True)
+            if features.is_file():
+                shutil.copy2(features, target.with_suffix(".npz"))
+        write_json_atomic(entry / "character.json", {"name": name, "mode": mode}, ensure_ascii=False, indent=2)
+        return target
+
+    @classmethod
+    def delete(cls, name: str) -> bool:
+        entry = cls._entry(name)
+        if not (entry / "character.json").is_file():
+            return False
+        shutil.rmtree(entry, ignore_errors=True)
+        return True
 
 
 class PresetManager:
@@ -1891,6 +2007,18 @@ def get_changelog_text(lang_name: str = "English") -> str:
     if lang_name in ("Polski", "Polish"):
         return (
             f"=== Historia Wersji i Zmiany Projektu Focus ({APP_VERSION}) ===\n\n"
+            "• v2.4.6 (Ocena klipów, wznawianie renderu i biblioteka postaci):\n"
+            "  - Ocena klipów: po skanie każdy klip dostaje od 0 do 100 punktów. Zostaw najlepsze klipy albo najlepsze minuty i zmieniaj wybór bez nowego skanu.\n"
+            "  - Solo albo razem: tylko klipy, w których nie widać innej twarzy, albo tylko te z drugą wybraną postacią.\n"
+            "  - Bez powtórek: z klipów z tymi samymi ujęciami (streszczenia, retrospekcje, openingi) zostaje tylko najlepszy.\n"
+            "  - Bez wypalonych napisów: klipy z napisami w obrazie można pominąć. Klipy z logo stacji są oznaczane.\n"
+            "  - Przerwany render można dokończyć po awarii, zapełnieniu lub odłączeniu dysku albo zamknięciu programu. Brak miejsca jest zgłaszany przed startem.\n"
+            "  - Limit rozmiaru i preset CapCut: program obniża bitrate, zostawia jedną ścieżkę audio, a gdy obraz by na tym ucierpiał, dzieli plik na części.\n"
+            "  - Biblioteka postaci: zapisz postać raz i używaj jej w innych odcinkach w obu aplikacjach.\n"
+            "  - Przycinanie: początek i koniec klipu można poprawić w podglądzie, a w wersji Qt także w tabeli.\n"
+            "  - Okno Qt: opcje przechodzą do kolejnego wiersza, zamiast być ucięte przy prawej krawędzi.\n"
+            "  - Folder, w którym nie można zapisywać, i znikający dysk są zgłaszane jasnym komunikatem, a znaki specjalne w imieniu postaci nie psują już nazwy pliku.\n"
+            "  - Paczka na Maca zawiera FFmpeg 9.1 na licencji GPL, a wszystkie paczki zawierają teksty licencji użytego oprogramowania.\n\n"
             "• v2.4.5 (Szybszy render i poprawka czasu w MKV):\n"
             "  - Render jest szybszy: dźwięk jest kompresowany podczas renderowania klipów, więc przy łączeniu wystarczy go skopiować. Obraz i dźwięk się nie zmieniły.\n"
             "  - Wykrywanie czarnych pasów kończy się, gdy tylko wiadomo, że ich nie ma, a kilka odcinków jest badanych jednocześnie.\n"
@@ -2217,6 +2345,18 @@ def get_changelog_text(lang_name: str = "English") -> str:
     else:
         return (
             f"=== Focus Project Changelog & Version History ({APP_VERSION}) ===\n\n"
+            "• v2.4.6 (Clip ratings, resumable renders and a character library):\n"
+            "  - Clip ratings: every clip gets a score from 0 to 100 after the scan. Keep the best clips or the best minutes and change your mind without a new scan.\n"
+            "  - Solo or together: keep only clips where nobody else's face is visible, or only those with a second chosen character.\n"
+            "  - No repeats: of clips that show the same shots in recaps, flashbacks and openings only the best one stays.\n"
+            "  - No burned-in text: clips with subtitles in the picture can be left out. Clips with a channel logo are marked.\n"
+            "  - Interrupted renders can be continued after a crash, a full or unplugged disk, or closing the app. Missing disk space is reported before the render starts.\n"
+            "  - Size limit and CapCut preset: the bitrate is lowered to fit, one sound track is kept, and the file is split into parts when the picture would suffer.\n"
+            "  - Character library: save a character once and use it for other episodes in both apps.\n"
+            "  - Trimming: the start and end of a clip can be corrected in the preview, in the Qt version also in the table.\n"
+            "  - Qt window: the options wrap instead of being cut off at the right edge.\n"
+            "  - An output folder that cannot be written to and a disk that disappears are reported clearly, and special characters in a character's name no longer break the file name.\n"
+            "  - The Mac package contains FFmpeg 9.1 under the GPL, and all packages contain the license texts of third-party software.\n\n"
             "• v2.4.5 (Faster rendering and MKV timing fix):\n"
             "  - Rendering is faster: sound is compressed while the clips render, so joining only copies it. Picture and sound are unchanged.\n"
             "  - Black bar detection stops as soon as bars are ruled out, and several episodes are examined at the same time.\n"
@@ -2657,25 +2797,114 @@ class TextboxLogHandler(logging.Handler):
         self.log_queue.put(("log", msg))
 
 
+class DiskFullError(RuntimeError):
+    """The target disk is, or would be, too small for the render."""
+
+
+def _render_failure(what: str, details: str, folder: Optional[Path] = None) -> RuntimeError:
+    full = "No space left on device" in details or "There is not enough space on the disk" in details
+    try:
+        # On a full disk not even the error message can be written
+        full = full or (folder is not None and shutil.disk_usage(folder).free < 5_000_000)
+    except OSError:
+        pass
+    if full:
+        return DiskFullError("The disk is full. Free some space and render again: finished clips are kept and will not be rendered twice.")
+    return RuntimeError(f"{what}: {details.strip()[-600:]}")
+
+
+class RenderWorkspace:
+    """
+    Folder with the finished clips of one output file. It outlives a crash, a full disk or a closed app;
+    the next render of the same file takes every clip whose source and settings are still the same.
+    """
+    PREFIX = "scenepack_tmp_"
+    KEEP_DAYS = 14
+
+    def __init__(self, output_path: Path):
+        name = self.PREFIX + hashlib.sha1(str(output_path.absolute()).encode("utf-8")).hexdigest()[:10]
+        self._lock = None
+        try:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            self.path = output_path.parent / name
+            self.path.mkdir(exist_ok=True)
+            if not self._acquire():
+                # The same file is being rendered by another Focus right now
+                self.path = Path(tempfile.mkdtemp(prefix=self.PREFIX, dir=str(output_path.parent)))
+        except OSError as e:
+            # The finished file could not be written there either, so say it now and not after hours of work
+            if e.errno == errno.ENOSPC:
+                raise _render_failure("", "No space left on device") from e
+            raise RuntimeError(f"Cannot write to '{output_path.parent}': {e.strerror or e}. Choose another output folder.") from e
+        self._remove_abandoned(output_path.parent)
+
+    def _acquire(self) -> bool:
+        lock = open(self.path / "lock", "w")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            if e.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                lock.close()
+                return False
+            # Some network disks cannot lock; two renders of one file at once are unlikely enough there
+        self._lock = lock
+        return True
+
+    def _remove_abandoned(self, folder: Path) -> None:
+        for old in folder.glob(self.PREFIX + "*"):
+            try:
+                if old != self.path and old.is_dir() and time.time() - old.stat().st_mtime > self.KEEP_DAYS * 86400:
+                    shutil.rmtree(old, ignore_errors=True)
+            except OSError:
+                pass
+
+    def finished(self, key: str) -> bool:
+        """True when the clip was completely written by an earlier attempt."""
+        try:
+            sizes = json.loads((self.path / f"{key}.json").read_text(encoding="utf-8"))
+            return bool(sizes) and all((self.path / name).stat().st_size == size for name, size in sizes.items())
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    def mark_finished(self, key: str, files: List[Path]) -> None:
+        write_json_atomic(self.path / f"{key}.json", {f.name: f.stat().st_size for f in files if f.exists()})
+
+    @staticmethod
+    def count_finished(path: Path) -> int:
+        return sum(1 for _ in path.glob("clip_*.json"))
+
+    def close(self, keep: bool) -> None:
+        if self._lock is not None:
+            self._lock.close()
+            self._lock = None
+        if not keep:
+            shutil.rmtree(self.path, ignore_errors=True)
+
+
 class SoundtrackEncoder:
     """
     Compresses one sound track while the clips are still rendering, so joining only has to copy it.
     One encoder takes the raw samples of all clips in order: separately compressed clips would leave gaps.
     """
-    def __init__(self, generator: "ScenePackGenerator", path: Path):
+    def __init__(self, generator: "ScenePackGenerator", path: Path, bitrate: str):
         generator._check_cancelled()
         self.generator, self.path, self.error_path = generator, path, path.with_suffix(".log")
         with open(self.error_path, "wb") as errors:
             self.process = subprocess.Popen(
                 [str(generator.ffmpeg_path), '-y', '-hide_banner', '-loglevel', 'error', '-f', 's16le', '-ar', '48000', '-ac', '2',
-                 '-i', 'pipe:0', '-c:a', 'aac', '-b:a', STUDIO_AUDIO_BITRATE, str(path)],
+                 '-i', 'pipe:0', '-c:a', 'aac', '-b:a', bitrate, str(path)],
                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors, creationflags=PlatformManager.get_creation_flags()
             )
         generator.register_subprocess(self.process)
 
     def _fail(self) -> None:
         self.generator._check_cancelled()
-        raise RuntimeError(f"Encoding the sound failed: {self.error_path.read_text(encoding='utf-8', errors='replace').strip()[-600:]}")
+        raise _render_failure("Encoding the sound failed", self.error_path.read_text(encoding='utf-8', errors='replace'), self.path.parent)
 
     def feed(self, samples: Path) -> None:
         try:
@@ -2767,10 +2996,14 @@ class ScenePackGenerator:
         # Re-entrant: the CLI's signal handler may call cancel() while this same thread holds the lock
         self._subproc_lock = threading.RLock()
         self._source_cache: Dict[str, dict] = {}
+        self.keep_finished = False
+        self.last_outputs: List[Path] = []
         self._hdr_support: Optional[str] = None
         self._letterbox_crop_cache: Dict[str, str] = {}
 
-    def cancel(self):
+    def cancel(self, keep_finished: bool = False):
+        """Stops all work. `keep_finished` leaves the clips rendered so far, so the render can be resumed later."""
+        self.keep_finished = keep_finished
         self.is_cancelled = True
         self.terminate_all_subprocesses()
 
@@ -2860,8 +3093,8 @@ class ScenePackGenerator:
             self.unregister_subprocess(proc)
 
     @staticmethod
-    def _download_file(url: str, destination: Path) -> None:
-        """Downloads over verified HTTPS into a partial file and moves it into place only when complete."""
+    def _download_file(url: str, destination: Path, sha256: Optional[str] = None) -> None:
+        """Downloads over verified HTTPS into a partial file and moves it into place only when complete and as expected."""
         try:
             import certifi
             context = ssl.create_default_context(cafile=certifi.where())
@@ -2873,6 +3106,8 @@ class ScenePackGenerator:
             request = urllib.request.Request(url, headers={"User-Agent": "Focus"})
             with urllib.request.urlopen(request, context=context, timeout=60) as response, open(partial, "wb") as out_file:
                 shutil.copyfileobj(response, out_file)
+            if sha256 and hashlib.sha256(partial.read_bytes()).hexdigest() != sha256:
+                raise RuntimeError(f"the file from {url} is not the expected one")
             os.replace(partial, destination)
         finally:
             partial.unlink(missing_ok=True)
@@ -2920,14 +3155,12 @@ class ScenePackGenerator:
                     if target.exists():
                         continue
                     if arm:
-                        self._download_file(f"https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/{name}-darwin-arm64.gz", archive_path)
-                        with gzip.open(archive_path, "rb") as stream:
-                            self._install_binary(stream, target)
+                        self._download_file(f"{FFMPEG_MACOS_ARM64_URL}/{name}.zip", archive_path, FFMPEG_MACOS_ARM64_SHA256[name])
                     else:
                         suffix = "" if name == "ffmpeg" else f"{name}/"
                         self._download_file(f"https://evermeet.cx/ffmpeg/getrelease/{suffix}zip", archive_path)
-                        with zipfile.ZipFile(archive_path) as archive, archive.open(name) as stream:
-                            self._install_binary(stream, target)
+                    with zipfile.ZipFile(archive_path) as archive, archive.open(name) as stream:
+                        self._install_binary(stream, target)
                     subprocess.run(["xattr", "-d", "com.apple.quarantine", str(target)], capture_output=True)
         except Exception as e:
             raise RuntimeError(f"FFmpeg is missing and could not be downloaded: {e}") from e
@@ -4469,8 +4702,14 @@ class ScenePackGenerator:
         return 3_000_000
 
     @staticmethod
-    def _rate_control_args(codec: str, export_quality: str, source_bps: Callable[[], int]) -> List[str]:
+    def _rate_control_args(codec: str, export_quality: str, source_bps: Callable[[], int], fixed_bps: Optional[int] = None) -> List[str]:
         """Translates a quality preset into the rate control options of the chosen encoder."""
+        if fixed_bps and 'prores' not in codec:
+            # A size limit was asked for: quality follows the bitrate
+            limit = ['-b:v', f"{fixed_bps // 1000}k"]
+            if 'libsvtav1' in codec:
+                return limit + ['-preset', '7']
+            return limit + ['-maxrate', f"{fixed_bps * 3 // 2000}k", '-bufsize', f"{fixed_bps * 2 // 1000}k"]
         quality_str = export_quality.lower()
         is_auto_source = any(k in quality_str for k in ("auto", "source", "źródł", "dopasuj", "match"))
 
@@ -4512,6 +4751,39 @@ class ScenePackGenerator:
             # AMD Advanced Media Framework (VCN ASIC encoder)
             return ['-quality', "speed" if ("draft" in quality_str or "low" in quality_str) else "quality"] + bitrate
         return bitrate
+
+    def _expected_bitrate(self, codec: str, export_quality: str, source: Path, pixels_per_second: float) -> int:
+        """Rough bits per second the chosen quality leads to, for size and disk space estimates."""
+        if 'prores' in codec:
+            return int(pixels_per_second * 3.5)
+        # The hardware encoders are driven by exactly this number; the CRF encoders usually stay below it
+        args = self._rate_control_args('h264_videotoolbox', export_quality, lambda: self.get_video_bitrate(source))
+        value = args[args.index('-b:v') + 1]
+        return int(float(value[:-1]) * {"k": 1e3, "M": 1e6}[value[-1]])
+
+    @staticmethod
+    def _bitrate_for_limit(codec: str, limit_bytes: int, seconds: float, audio_bps: int, nominal_bps: int, pixels_per_second: float) -> int:
+        """Highest bitrate that fits the limit, never above the chosen quality, never so low that the picture falls apart."""
+        # Encoders overshoot a little and the container needs room as well
+        fitting = int(limit_bytes * 8 * 0.94 / max(0.1, seconds)) - audio_bps
+        modern = any(name in codec.lower() for name in ("hevc", "265", "av1"))
+        lowest = int(pixels_per_second * (0.03 if modern else 0.05))  # 1080p24: 1.5 or 2.5 Mbps
+        return max(300_000, min(nominal_bps, max(fitting, lowest)))
+
+    def _check_free_space(self, folder: Path, codec: str, needed: float) -> None:
+        """Stops a render that cannot fit before it has worked all night. Clips and the joined file exist side by side for a moment."""
+        try:
+            free = shutil.disk_usage(folder).free
+            free += sum(f.stat().st_size for f in folder.iterdir() if f.name.startswith("clip_"))
+        except OSError:
+            return
+        msg = f"this render needs about {needed / 1e9:.1f} GB on '{folder.anchor if os.name == 'nt' else folder.parent}', {free / 1e9:.1f} GB are free"
+        exact = any(name in codec for name in ("videotoolbox", "nvenc", "amf", "qsv"))
+        if free < needed * (0.8 if exact else 0.4):
+            raise DiskFullError(f"Not enough disk space: {msg}. Choose another disk, a lower quality or a size limit.")
+        if free < needed * 1.1:
+            logging.warning(msg)
+            self.log_queue.put(("log", f"[WARNING] Disk space is tight: {msg}."))
 
     def _hdr_filter(self, color_meta: dict) -> str:
         """
@@ -4637,11 +4909,17 @@ class ScenePackGenerator:
         audio_normalize: bool = False,
         deinterlace: bool = False,
         export_fps: Optional[float] = None,
+        max_size_gb: Optional[float] = None,
         **kwargs: Any
     ) -> Optional[Path]:
         """
         Renders the intervals and joins them into one scenepack. Returns the file actually written
         (its extension changes when the codec does not fit the container), or None without intervals.
+
+        With `max_size_gb` the bitrate is chosen to fit, only one sound track is kept, and when the picture
+        would suffer too much the scenepack is split; `last_outputs` then lists all parts.
+
+        An interrupted render continues where it stopped, see RenderWorkspace.
 
         Every clip is encoded as an exact number of frames plus exactly as many audio samples, and the
         sound is compressed once, after joining. Joining separately compressed clips left a gap at every
@@ -4683,13 +4961,28 @@ class ScenePackGenerator:
             if output_path.resolve() == src.resolve() or (output_path.exists() and src.exists() and output_path.samefile(src)):
                 raise ValueError(f"'{output_path.name}' is one of the source videos. Choose a different output name so the original is not overwritten.")
 
-        try:
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            temp_dir = Path(tempfile.mkdtemp(prefix="scenepack_tmp_", dir=str(output_path.parent)))
-        except OSError as e:
-            logging.warning(f"Could not create temp dir on target volume ({e}), falling back to system temp.")
-            temp_dir = Path(tempfile.mkdtemp(prefix="scenepack_tmp_"))
+        limit_bytes = int(max_size_gb * 1e9) if max_size_gb and max_size_gb > 0 else 0
+        if limit_bytes and str(audio_track_index) == "-1":
+            self.log_queue.put(("log", "Size limit: keeping the first sound track only (phone editors play all of them at once)."))
+            audio_track_index = 0
+        audio_bitrate = LIMITED_AUDIO_BITRATE if limit_bytes else STUDIO_AUDIO_BITRATE
 
+        workspace = RenderWorkspace(output_path)
+        temp_dir = workspace.path
+        already_done = RenderWorkspace.count_finished(temp_dir)
+        self.last_outputs = []
+        write_unfinished_render(self.app_dir, {
+            "output": str(output_path), "folder": str(temp_dir), "total": len(clips),
+            "clips": [{"source": str(src), "start": start, "end": end, "avg_x": avg_x} for src, start, end, avg_x in clips],
+            "options": {
+                "aspect_ratio": aspect_ratio, "audio_track_index": audio_track_index, "export_quality": export_quality,
+                "video_codec": video_codec, "container_format": container_format, "export_clips_folder": export_clips_folder,
+                "auto_crop_black_bars": auto_crop_black_bars, "export_timeline_xml": export_timeline_xml,
+                "audio_normalize": audio_normalize, "deinterlace": deinterlace, "export_fps": export_fps, "max_size_gb": max_size_gb
+            }
+        })
+
+        succeeded = False
         soundtracks: List[SoundtrackEncoder] = []
         try:
             SystemTelemetry.log_system_telemetry(target_path=output_path.parent, session_config={
@@ -4729,31 +5022,63 @@ class ScenePackGenerator:
                 logging.info(msg)
                 self.log_queue.put(("log", msg))
 
+            # Cut on whole source frames, so the file and the exported timelines agree
+            frame_plan = []
+            for src, start, end, _ in clips:
+                src_rate = source_fps[src]
+                first_frame = max(0, round(start * src_rate))
+                last_frame = max(first_frame + 1, round(end * src_rate))
+                frame_plan.append((first_frame, max(1, round((last_frame - first_frame) / src_rate * fps))))
+            audio_bps = int(audio_bitrate.rstrip("k")) * 1000 * audio_tracks
+            nominal_bps, limited_bps = {}, None
+            for src in sources:
+                size = canvas or layouts[src]["size"]
+                nominal_bps[src] = self._expected_bitrate(codec, export_quality, src, size[0] * size[1] * float(fps))
+            seconds_total = float(sum(frames for _, frames in frame_plan) / fps)
+            if limit_bytes:
+                width, height = canvas or layouts[main_source]["size"]
+                limited_bps = self._bitrate_for_limit(codec, limit_bytes, seconds_total, audio_bps, max(nominal_bps.values()), (width or 1920) * (height or 1080) * float(fps))
+                msg = f"Size limit {max_size_gb:g} GB: using {limited_bps / 1e6:.1f} Mbps for {seconds_total / 60:.1f} minutes."
+                logging.info(msg)
+                self.log_queue.put(("log", msg))
+
             total_segments = len(clips)
-            completed_count = 0
+            completed_count = reused_count = 0
+            disk_full = threading.Event()
             count_lock = threading.Lock()
             track_scale = fps.numerator * math.ceil(10000 / fps.numerator)
             # FFmpeg cannot store AV1 in MOV; MOV keeps exact frame times for everything else
             chunk_ext = "mp4" if "av1" in codec.lower() else "mov"
             pix_fmt = 'yuv422p10le' if 'prores' in codec.lower() else 'yuv420p'
 
+            source_stamps = {}
+            for src in sources:
+                try:
+                    stat = src.stat()
+                    source_stamps[src] = [str(src), stat.st_size, stat.st_mtime_ns]
+                except OSError:
+                    source_stamps[src] = [str(src), 0, 0]
+            key_uses: Dict[str, int] = {}
+            if already_done:
+                msg = f"Resuming: up to {min(already_done, total_segments)} of {total_segments} clips are ready from the previous attempt."
+                logging.info(msg)
+                self.log_queue.put(("log", msg))
+            self._check_free_space(temp_dir, codec, sum(
+                float(frames / fps) * ((limited_bps or nominal_bps[clip[0]]) * 2 + audio_bps + 1_536_000 * audio_tracks) / 8
+                for clip, (_, frames) in zip(clips, frame_plan)))
+
             def process_segment(index_and_clip):
                 """Encodes one clip. Returns (video chunk, raw samples per track, source start, frame count) or an error text."""
-                nonlocal completed_count
+                nonlocal completed_count, reused_count
                 i, (src, start, end, avg_x) = index_and_clip
                 self._check_cancelled()
+                if disk_full.is_set():
+                    return "the disk is full"
 
-                # Cut on whole source frames, so the file and the exported timelines agree
-                src_rate = source_fps[src]
-                first_frame = max(0, round(start * src_rate))
-                last_frame = max(first_frame + 1, round(end * src_rate))
-                frames = max(1, round((last_frame - first_frame) / src_rate * fps))
+                first_frame, frames = frame_plan[i]
                 samples = round(frames * 48000 / fps)
-                clip_start = float(first_frame / src_rate)
+                clip_start = float(first_frame / source_fps[src])
                 clip_seconds = float(frames / fps)
-
-                video_chunk = temp_dir / f"chunk_{i:04d}.{chunk_ext}"
-                audio_chunks = [temp_dir / f"audio_{i:04d}_{number}.raw" for number in range(audio_tracks)]
                 layout = layouts[src]
                 pre = ("bwdif=mode=0:parity=-1:deint=1," if deinterlace else "") + (f"{hdr_filters[src]}," if hdr_filters[src] else "")
                 picture = self._picture_filter(layout, avg_x, canvas)
@@ -4766,7 +5091,7 @@ class ScenePackGenerator:
                     audio_filter += ",loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000"
                 audio_filter += f",apad,atrim=end_sample={samples}"
 
-                def build(hwaccel: List[str]) -> List[str]:
+                def build(hwaccel: List[str], video_chunk: Any, audio_chunks: List[Any]) -> List[str]:
                     cmd = [str(self.ffmpeg_path), '-y', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1'] + hwaccel + [
                         # A hair early: Matroska rounds frame times to 1 ms and would lose the first frame
                         '-ss', f"{max(0.0, clip_start - 0.003):.6f}",
@@ -4783,7 +5108,7 @@ class ScenePackGenerator:
                     else:
                         cmd += ['-map', '0:V:0', '-vf', video_filter]
                     return cmd + ['-c:v', codec] + extra_args + self._rate_control_args(
-                        codec, export_quality, lambda: self.get_video_bitrate(src)
+                        codec, export_quality, lambda: self.get_video_bitrate(src), limited_bps
                     ) + [
                         '-g', '24', '-keyint_min', '24', '-bf', '0',
                         '-pix_fmt', pix_fmt,
@@ -4794,13 +5119,27 @@ class ScenePackGenerator:
                         str(video_chunk)
                     ]
 
-                hwaccel_flags = self._get_hwaccel_args()
-                result = self.run_subprocess(build(hwaccel_flags), capture_output=True, text=True)
-                self._check_cancelled()
-                if result.returncode != 0 and hwaccel_flags:
-                    # Some codecs cannot be decoded in hardware
-                    result = self.run_subprocess(build([]), capture_output=True, text=True)
+                # The name says everything the clip depends on, so a changed setting or source never reuses an old one
+                recipe = json.dumps([build([], "video", list(range(audio_tracks))), source_stamps[src]])
+                key = f"clip_{hashlib.sha1(recipe.encode('utf-8')).hexdigest()[:16]}"
+                with count_lock:
+                    copies = key_uses[key] = key_uses.get(key, 0) + 1
+                if copies > 1:
+                    key += f"_{copies}"
+                video_chunk = temp_dir / f"{key}.{chunk_ext}"
+                audio_chunks = [temp_dir / f"{key}_{number}.raw" for number in range(audio_tracks)]
+
+                reused = workspace.finished(key)
+                if reused:
+                    result = subprocess.CompletedProcess([], 0, "", "")
+                else:
+                    hwaccel_flags = self._get_hwaccel_args()
+                    result = self.run_subprocess(build(hwaccel_flags, video_chunk, audio_chunks), capture_output=True, text=True)
                     self._check_cancelled()
+                    if result.returncode != 0 and hwaccel_flags:
+                        # Some codecs cannot be decoded in hardware
+                        result = self.run_subprocess(build([], video_chunk, audio_chunks), capture_output=True, text=True)
+                        self._check_cancelled()
 
                 error = None
                 encoded = re.findall(r"^frame=\s*(\d+)", result.stdout or "", re.MULTILINE)
@@ -4808,8 +5147,17 @@ class ScenePackGenerator:
                     error = (result.stderr or "").strip()[-400:] or f"FFmpeg exited with code {result.returncode}"
                 elif not video_chunk.exists() or (encoded and int(encoded[-1]) == 0):
                     error = "there is no picture in this part of the file"
+                if error and isinstance(_render_failure("", error), DiskFullError):
+                    disk_full.set()
+                elif not error and not reused:
+                    try:
+                        workspace.mark_finished(key, [video_chunk, *audio_chunks])
+                    except OSError:
+                        disk_full.set()
+                        error = "the disk is full"
 
                 with count_lock:
+                    reused_count += reused
                     completed_count += 1
                     done = completed_count
                 self.log_queue.put(("progress", 0.95 * done / total_segments, f"Rendering clips: {done}/{total_segments} ({int(100 * done / total_segments)}%)"))
@@ -4828,15 +5176,44 @@ class ScenePackGenerator:
             logging.info(encode_msg)
             self.log_queue.put(("log", encode_msg))
 
-            # M4A for MKV as well: FFmpeg 6 loses the encoder's lead-in when copying from MKA, and the sound comes 21 ms late
-            soundtracks += [SoundtrackEncoder(self, temp_dir / f"sound_{number}.m4a") for number in range(audio_tracks)]
+            # One part, or several under a size limit. M4A for MKV as well: FFmpeg 6 loses the encoder's
+            # lead-in when copying from MKA, and the sound comes 21 ms late.
+            parts: List[Dict[str, Any]] = []
+
+            def add_to_part(clip, result) -> None:
+                video_chunk, audio_chunks, _, frames = result
+                size = (video_chunk.stat().st_size if limit_bytes else 0) + float(frames / fps) * audio_bps / 8
+                if not parts or (limit_bytes and parts[-1]["bytes"] + size > limit_bytes * 0.99):
+                    if parts:
+                        for soundtrack in parts[-1]["sound"]:
+                            soundtrack.finish()
+                    number = len(parts) + 1
+                    parts.append({"bytes": 0.0, "chunks": [], "sound": []})
+                    for track in range(audio_tracks):
+                        soundtrack = SoundtrackEncoder(self, temp_dir / f"sound_{number}_{track}.m4a", audio_bitrate)
+                        soundtracks.append(soundtrack)
+                        parts[-1]["sound"].append(soundtrack)
+                parts[-1]["bytes"] += size
+                parts[-1]["chunks"].append((clip, result))
+                for soundtrack, samples in zip(parts[-1]["sound"], audio_chunks):
+                    soundtrack.feed(samples)
+
             results = []
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                for result in executor.map(process_segment, enumerate(clips)):
+                for clip, result in zip(clips, executor.map(process_segment, enumerate(clips))):
                     results.append(result)
-                    if not isinstance(result, str):
-                        for soundtrack, samples in zip(soundtracks, result[1]):
-                            soundtrack.feed(samples)
+                    if not isinstance(result, str) and not disk_full.is_set():
+                        add_to_part(clip, result)
+            gone = "" if temp_dir.exists() else str(output_path.parent)
+            for clip, result in zip(clips, results):
+                if isinstance(result, str) and clip[0] not in missing and not clip[0].exists():
+                    gone = str(clip[0])
+            if gone:
+                raise RuntimeError(f"The disk with '{gone}' is no longer available. Connect it and render again: finished clips are kept.")
+            if disk_full.is_set():
+                raise _render_failure("", "No space left on device")
+            if reused_count:
+                self.log_queue.put(("log", f"Took {reused_count} of {total_segments} clips from the previous attempt."))
 
             chunks = [(clip, res) for clip, res in zip(clips, results) if not isinstance(res, str)]
             failures = [(i, clip, res) for i, (clip, res) in enumerate(zip(clips, results), start=1) if isinstance(res, str)]
@@ -4849,58 +5226,71 @@ class ScenePackGenerator:
                                     + ", ".join(f"#{i}" for i, _, _ in failures[:20])))
 
             # Joining: picture is copied with recomputed frame times, sound was compressed once from the exact samples
-            total_frames = sum(res[3] for _, res in chunks)
-            join_seconds = float(total_frames / fps)
-            video_list = temp_dir / "video_list.txt"
-            write_concat_list([res[0] for _, res in chunks], video_list)
-            joined = temp_dir / f"joined.{target_ext}"
+            join_seconds = float(sum(res[3] for _, res in chunks) / fps)
             tag_args = ['-tag:v', 'hvc1'] if 'hevc' in codec.lower() or '265' in codec else []
             container_args = (tag_args + ['-movflags', '+faststart']) if target_ext in ('mp4', 'mov', 'm4v') else []
-
-            def report_join(line: str) -> None:
-                found = re.match(r"out_time_us=(\d+)", line)
-                if found:
-                    share = min(1.0, int(found.group(1)) / 1e6 / max(0.001, join_seconds))
-                    self.log_queue.put(("progress", 0.95 + 0.05 * share, f"Joining {len(chunks)} clips... ({int(share * 100)}%)"))
-
             logging.info("Joining extracted scenes...")
+            joined_seconds = 0.0
+
+            def join_part(number: int, part: Dict[str, Any]) -> Path:
+                nonlocal joined_seconds
+                video_list = temp_dir / f"video_list_{number}.txt"
+                write_concat_list([res[0] for _, res in part["chunks"]], video_list)
+                joined = temp_dir / f"joined_{number}.{target_ext}"
+
+                def report_join(line: str) -> None:
+                    found = re.match(r"out_time_us=(\d+)", line)
+                    if found:
+                        share = min(1.0, (joined_seconds + int(found.group(1)) / 1e6) / max(0.001, join_seconds))
+                        self.log_queue.put(("progress", 0.95 + 0.05 * share, f"Joining {len(chunks)} clips... ({int(share * 100)}%)"))
+
+                join_cmd = [
+                    str(self.ffmpeg_path), '-y', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1',
+                    '-f', 'concat', '-safe', '0', '-i', str(video_list)
+                ]
+                for soundtrack in part["sound"]:
+                    join_cmd += ['-i', str(soundtrack.finish())]
+                join_cmd += ['-map', '0:v:0', '-c:v', 'copy']
+                if target_ext != 'mkv':
+                    # Not for Matroska: FFmpeg 6 reads the new times in the wrong unit there, and its times
+                    # are whole milliseconds anyway, which the exact lengths of the chunks already give
+                    join_cmd += ['-bsf:v', f"setts=ts=round(N*{fps.denominator}/{fps.numerator}/TB)"]
+                if audio_tracks:
+                    for track in range(1, audio_tracks + 1):
+                        join_cmd += ['-map', f'{track}:a']
+                    join_cmd += ['-c:a', 'copy']
+                    tags = self._probe_source(main_source)["audio"]
+                    for out_index, track in enumerate(audio_plan[main_source]):
+                        if track is not None and track < len(tags):
+                            for key, value in tags[track].items():
+                                join_cmd += [f'-metadata:s:a:{out_index}', f'{key}={value}']
+                join_cmd += container_args + [str(joined)]
+                join_result = self.run_subprocess(join_cmd, text=True, on_stdout_line=report_join)
+                self._check_cancelled()
+                if join_result.returncode != 0 or not joined.exists():
+                    raise _render_failure("Joining the clips failed", join_result.stderr or "", temp_dir)
+                joined_seconds += float(sum(res[3] for _, res in part["chunks"]) / fps)
+                return joined
+
             self.log_queue.put(("progress", 0.95, f"Joining {len(chunks)} clips..."))
-            join_cmd = [
-                str(self.ffmpeg_path), '-y', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1',
-                '-f', 'concat', '-safe', '0', '-i', str(video_list)
-            ]
-            for soundtrack in soundtracks:
-                join_cmd += ['-i', str(soundtrack.finish())]
-            join_cmd += ['-map', '0:v:0', '-c:v', 'copy']
-            if target_ext != 'mkv':
-                # Not for Matroska: FFmpeg 6 reads the new times in the wrong unit there, and its times
-                # are whole milliseconds anyway, which the exact lengths of the chunks already give
-                join_cmd += ['-bsf:v', f"setts=ts=round(N*{fps.denominator}/{fps.numerator}/TB)"]
-            if audio_tracks:
-                for number in range(1, audio_tracks + 1):
-                    join_cmd += ['-map', f'{number}:a']
-                join_cmd += ['-c:a', 'copy']
-                tags = self._probe_source(main_source)["audio"]
-                for out_index, track in enumerate(audio_plan[main_source]):
-                    if track is not None and track < len(tags):
-                        for key, value in tags[track].items():
-                            join_cmd += [f'-metadata:s:a:{out_index}', f'{key}={value}']
-            join_cmd += container_args + [str(joined)]
-            join_result = self.run_subprocess(join_cmd, text=True, on_stdout_line=report_join)
-            self._check_cancelled()
-            if join_result.returncode != 0 or not joined.exists():
-                raise RuntimeError(f"Joining the clips failed: {(join_result.stderr or '').strip()[-600:]}")
+            targets = [output_path] if len(parts) == 1 else [
+                output_path.with_name(f"{output_path.stem}_part{number}{output_path.suffix}") for number in range(1, len(parts) + 1)]
+            if any(target.exists() and src.exists() and target.samefile(src) for target in targets for src in sources):
+                raise ValueError("One of the parts would overwrite a source video. Choose a different output name.")
+            joined_files = [join_part(number, part) for number, part in enumerate(parts, start=1)]
             # The previous version of the file stays intact until the new one is complete
-            try:
-                os.replace(joined, output_path)
-            except OSError:
-                shutil.move(str(joined), str(output_path))
+            for joined, target in zip(joined_files, targets):
+                try:
+                    os.replace(joined, target)
+                except OSError:
+                    shutil.move(str(joined), str(target))
+            output_path = targets[0]
 
             encode_duration = max(0.001, time.time() - encode_start_time)
-            out_size_mb = output_path.stat().st_size / (1024 * 1024)
+            out_size_mb = sum(target.stat().st_size for target in targets) / (1024 * 1024)
             for msg in (
                 f"[PERF] Encoding & Concat complete in {encode_duration:.2f}s ({encode_duration / len(chunks):.2f}s/chunk) | Output Size: {out_size_mb:.2f} MB | Codec: {codec}",
-                f"[SUMMARY] Scenepack Ready: '{output_path.name}' ({out_size_mb:.1f} MB, {len(chunks)} clips, {join_seconds:.1f}s, format .{target_ext})"
+                f"[SUMMARY] Scenepack Ready: {', '.join(target.name for target in targets)} ({out_size_mb:.1f} MB, {len(chunks)} clips, {join_seconds:.1f}s, format .{target_ext})"
             ):
                 logging.info(msg)
                 self.log_queue.put(("log", msg))
@@ -4918,7 +5308,7 @@ class ScenePackGenerator:
                         cmd += ['-f', 's16le', '-ar', '48000', '-ac', '2', '-i', str(samples)]
                     for stream in ['0:v:0'] + [f'{track}:a' for track in range(1, len(audio_chunks) + 1)]:
                         cmd += ['-map', stream]
-                    cmd += ['-c:v', 'copy', '-c:a', 'aac', '-b:a', STUDIO_AUDIO_BITRATE] + container_args
+                    cmd += ['-c:v', 'copy', '-c:a', 'aac', '-b:a', audio_bitrate] + container_args
                     cmd.append(str(clips_dir / f"Scene_{number:0{digits}d}.{target_ext}"))
                     return self.run_subprocess(cmd, capture_output=True, text=True).returncode == 0
 
@@ -4930,19 +5320,32 @@ class ScenePackGenerator:
                 logging.info(msg)
                 self.log_queue.put(("log", msg))
 
-            self._write_companion_files(
-                output_path, [(clip[0], res[2], float(res[2] + res[3] / fps)) for clip, res in chunks],
-                source_fps=float(source_fps[main_source]), output_fps=float(fps), codec=codec, timelines=export_timeline_xml,
-                has_audio=audio_tracks > 0, crop=self._letterbox_crop_cache.get(str(main_source)) if auto_crop_black_bars else None,
-                main_source=main_source
-            )
+            for target, part in zip(targets, parts):
+                self._write_companion_files(
+                    target, [(clip[0], res[2], float(res[2] + res[3] / fps)) for clip, res in part["chunks"]],
+                    source_fps=float(source_fps[main_source]), output_fps=float(fps), codec=codec, timelines=export_timeline_xml,
+                    has_audio=audio_tracks > 0, crop=self._letterbox_crop_cache.get(str(main_source)) if auto_crop_black_bars else None,
+                    main_source=main_source
+                )
+            self.last_outputs = targets
+            succeeded = True
             self.log_queue.put(("progress", 1.0, "Render complete"))
             return output_path
+        except OSError as e:
+            if e.errno == errno.ENOSPC:
+                raise _render_failure("", "No space left on device") from e
+            raise
         finally:
             for soundtrack in soundtracks:
                 soundtrack.close()
-            logging.info("Cleaning up temporary chunk files...")
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            # Cancelling throws away what this run made, but never the work of an earlier, interrupted one
+            given_up = self.is_cancelled and not self.keep_finished and not already_done
+            # A folder that is suddenly missing went away together with its disk
+            keep = not succeeded and not given_up and (RenderWorkspace.count_finished(temp_dir) > 0 or not temp_dir.exists())
+            logging.info(f"Keeping finished clips for a later attempt: {temp_dir}" if keep else "Cleaning up temporary chunk files...")
+            workspace.close(keep)
+            if not keep:
+                clear_unfinished_render(self.app_dir)
             gc.collect()
 
     def extract_thumbnails(self, clips: List[Any], size: Tuple[int, int] = (160, 90),
@@ -5229,6 +5632,28 @@ class ScenePackGenerator:
 
         return all_intervals
 
+    def rate_and_select(self, video_path: Any, intervals: List[Any], ref_image_path: Any, companion_image: Any = None,
+                        **rules: Any) -> Tuple[List[dict], List[bool]]:
+        """
+        Rates the scanned clips and applies the selection rules of scenepack_analysis.select_clips.
+        Returns a report and a keep flag per clip, and adds both to the saved scan.
+        """
+        from scenepack_analysis import analyze_clips, select_clips
+        default_source = next(p for p in parse_video_paths(video_path) if p.is_file())
+        reports = [r.as_dict() for r in analyze_clips(self, intervals, default_source, ref_image_path, companion_image)]
+        clips = list(iter_clips(intervals, default_source))
+        keep = select_clips(reports, [end - start for _, start, end in clips], **rules)
+        try:
+            checkpoint = self.app_dir / SCAN_CHECKPOINT_NAME
+            data = json.loads(checkpoint.read_text(encoding="utf-8"))
+            if len(data.get("intervals", [])) == len(reports):
+                for item, report, selected in zip(data["intervals"], reports, keep):
+                    item.update(report, selected=selected)
+                write_json_atomic(checkpoint, data, indent=2)
+        except (OSError, ValueError, AttributeError, TypeError) as e:
+            logging.warning(f"The ratings could not be added to the saved scan: {e}")
+        return reports, keep
+
     def _extend_to_pauses(self, v_path: Path, intervals: List[Any], scene_cuts: List[float],
                           silences: List[Tuple[float, float]], ref_data: Any) -> List[Tuple[float, float, float]]:
         """Stretches clip edges to the nearest pause in speech: at most 2.5 s and never across a camera cut."""
@@ -5332,10 +5757,14 @@ class ScenePackGenerator:
         audio_normalize: bool = False,
         deinterlace: bool = False,
         export_fps: Optional[float] = None,
+        max_size_gb: Optional[float] = None,
+        selection: Optional[dict] = None,
+        companion_image: Any = None,
         **kwargs: Any
     ) -> Optional[Path]:
         """
         Main pipeline method: scan, then render. Returns the finished file, or None when the character was not found.
+        `selection` holds the rules of scenepack_analysis.select_clips; without it every clip is rendered.
         """
         try:
             intervals = self.scan_and_prepare(
@@ -5363,6 +5792,15 @@ class ScenePackGenerator:
             self.log_queue.put(("log", str(e)))
             return None
 
+        if selection:
+            _, keep = self.rate_and_select(video_path, intervals, ref_image_path, companion_image, **selection)
+            intervals = [interval for interval, kept in zip(intervals, keep) if kept]
+            if not intervals:
+                msg = "None of the clips matches the selection rules."
+                logging.warning(msg)
+                self.log_queue.put(("log", msg))
+                return None
+
         return self.extract_and_concat(
             video_path=next(p for p in parse_video_paths(video_path) if p.is_file()),
             intervals=intervals,
@@ -5377,5 +5815,6 @@ class ScenePackGenerator:
             export_timeline_xml=export_timeline_xml,
             audio_normalize=audio_normalize,
             deinterlace=deinterlace,
-            export_fps=export_fps
+            export_fps=export_fps,
+            max_size_gb=max_size_gb
         )

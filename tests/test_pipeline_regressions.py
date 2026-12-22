@@ -3,6 +3,7 @@ End-to-end regression tests. They run the real FFmpeg on small generated videos,
 covered here were invisible to tests that only looked at command lines.
 """
 import _sandbox  # noqa: F401  (keeps tests out of the real home folder)
+import hashlib
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,7 +25,8 @@ import scenepack_generator_backend as backend
 from scenepack_generator_backend import OperationCancelled, ScenePackGenerator
 
 CLI = Path(backend.__file__).with_name("scenepack_generator.py")
-BUNDLED_FFMPEG = CLI.parent / ".bin_cache" / "ffmpeg_static"  # older than most installed ones; shipped in the DMG
+# FFmpeg 6, which earlier versions of Focus shipped and downloaded; many computers still have it
+OLD_FFMPEG = CLI.parent / ".bin_cache" / "ffmpeg_static"
 HAS_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
 
 
@@ -82,7 +85,7 @@ class TestRealRendering(unittest.TestCase):
     def test_joined_clips_have_no_gaps_and_equally_long_sound(self):
         intervals = [(0.31 + i * 0.7, 0.31 + i * 0.7 + 0.5, 0.5) for i in range(12)]
         installed = self.generator.ffmpeg_path
-        binaries = [installed] + ([BUNDLED_FFMPEG] if BUNDLED_FFMPEG.exists() else [])
+        binaries = [installed] + ([OLD_FFMPEG] if OLD_FFMPEG.exists() else [])
         for binary, name in [(binary, name) for binary in binaries for name in ("cadence.mp4", "cadence.mkv")]:
             with self.subTest(name, ffmpeg=str(binary)):
                 self.generator.ffmpeg_path = binary
@@ -97,11 +100,153 @@ class TestRealRendering(unittest.TestCase):
                 self.assertAlmostEqual(len(samples) / 2 / 48000, 144 * 1001 / 24000, delta=0.03 if binary == installed else 0.043)
 
     def test_broken_sound_encoder_is_reported_and_leaves_nothing_behind(self):
-        with patch.object(backend, "STUDIO_AUDIO_BITRATE", "nonsense"):
+        start_encoder = backend.SoundtrackEncoder.__init__
+
+        def start_and_kill(encoder, *args):
+            start_encoder(encoder, *args)
+            encoder.process.kill()
+
+        intervals = [(1.0, 2.0, 0.5), (3.0, 4.0, 0.5)]
+        with patch.object(backend.SoundtrackEncoder, "__init__", start_and_kill):
             with self.assertRaisesRegex(RuntimeError, "Encoding the sound failed"):
-                self.render("no_sound.mp4", [(1.0, 2.0, 0.5), (3.0, 4.0, 0.5)])
+                self.render("no_sound.mp4", intervals)
         self.assertFalse((self.dir / "no_sound.mp4").exists())
+        self.assertIsNotNone(self.render("no_sound.mp4", intervals))
         self.assertEqual(list(self.dir.glob("scenepack_tmp_*")), [])
+
+    def rendered_clips(self):
+        """Counts the clips FFmpeg really encodes from now on."""
+        encoded, run = [], self.generator.run_subprocess
+
+        def record(cmd, **kwargs):
+            if "-video_track_timescale" in cmd:
+                encoded.append(cmd)
+            return run(cmd, **kwargs)
+        patcher = patch.object(self.generator, "run_subprocess", record)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return encoded
+
+    def test_interrupted_render_continues_with_the_finished_clips(self):
+        intervals = [(float(i), i + 0.8, 0.5) for i in range(10)]
+        reference = self.render("whole.mp4", intervals)
+        encoded = self.rendered_clips()
+        with patch.object(backend, "write_concat_list", side_effect=OSError("power cut")):
+            with self.assertRaises(OSError):
+                self.render("resumed.mp4", intervals)
+        job = backend.find_unfinished_render(self.generator.app_dir)
+        self.assertEqual((job["done"], job["total"], job["output"]), (10, 10, str(self.dir / "resumed.mp4")))
+        # One clip was only half written when the power went
+        victim = next(Path(cmd[-1]) for cmd in encoded if 3 < float(cmd[cmd.index("-ss") + 1]) < 5)
+        victim.write_bytes(victim.read_bytes()[:500])
+
+        encoded.clear()
+        changed = intervals[:-1] + [(9.0, 9.5, 0.5)]
+        out = self.render("resumed.mp4", changed)
+        self.assertEqual(len(encoded), 2)  # the damaged and the changed one
+        self.assertAlmostEqual(float(probe(out, "-show_format")["format"]["duration"]),
+                               float(probe(reference, "-show_format")["format"]["duration"]) - 0.3, delta=0.06)
+        self.assertEqual(list(self.dir.glob("scenepack_tmp_*")), [])
+        self.assertIsNone(backend.find_unfinished_render(self.generator.app_dir))
+
+    def test_other_settings_never_reuse_old_clips(self):
+        intervals = [(1.0, 2.0, 0.5), (4.0, 5.0, 0.5)]
+        with patch.object(backend, "write_concat_list", side_effect=OSError("power cut")):
+            with self.assertRaises(OSError):
+                self.render("setting.mp4", intervals)
+        encoded = self.rendered_clips()
+        self.render("setting.mp4", intervals, aspect_ratio="9:16 Vertical (Auto-Track)")
+        self.assertEqual(len(encoded), 2)
+
+    def test_cancel_removes_clips_but_closing_the_app_keeps_them(self):
+        for keep in (False, True):
+            generator = ScenePackGenerator(log_queue=RecordingQueue())
+            original = generator.run_subprocess
+
+            def cancel_when_joining(cmd, **kwargs):
+                if "concat" in cmd:
+                    generator.cancel(keep_finished=keep)
+                return original(cmd, **kwargs)
+            with patch.object(generator, "run_subprocess", cancel_when_joining), self.assertRaises(OperationCancelled):
+                generator.extract_and_concat(self.ep1, [(1.0, 2.0, 0.5), (3.0, 4.0, 0.5)], self.dir / "stop.mp4", video_codec="h264")
+            self.assertEqual(backend.find_unfinished_render(generator.app_dir) is not None, keep)
+        # The second attempt found clips of an interrupted one; cancelling it must not destroy them
+        generator = ScenePackGenerator(log_queue=RecordingQueue())
+        with patch.object(backend, "write_concat_list", side_effect=lambda *_: generator.cancel()), self.assertRaises(OperationCancelled):
+            generator.extract_and_concat(self.ep1, [(1.0, 2.0, 0.5), (3.0, 4.0, 0.5)], self.dir / "stop.mp4", video_codec="h264")
+        self.assertEqual(backend.find_unfinished_render(generator.app_dir)["done"], 2)
+        backend.discard_unfinished_render(generator.app_dir)
+        self.assertEqual(list(self.dir.glob("scenepack_tmp_*")), [])
+
+    def test_full_disk_is_reported_before_and_during_the_render(self):
+        usage = shutil.disk_usage(self.dir)
+        with patch.object(backend.shutil, "disk_usage", return_value=usage._replace(free=1000)):
+            with self.assertRaisesRegex(backend.DiskFullError, "Not enough disk space"):
+                self.render("full.mp4", [(1.0, 5.0, 0.5)])
+        run = self.generator.run_subprocess
+
+        def out_of_space(cmd, **kwargs):
+            if "-video_track_timescale" in cmd and "-ss" in cmd and float(cmd[cmd.index("-ss") + 1]) > 5:
+                return subprocess.CompletedProcess(cmd, 1, "", "av_interleaved_write_frame(): No space left on device")
+            return run(cmd, **kwargs)
+        with patch.object(self.generator, "run_subprocess", out_of_space):
+            with self.assertRaisesRegex(backend.DiskFullError, "finished clips are kept"):
+                self.render("full.mp4", [(float(i), i + 0.5, 0.5) for i in range(10)])
+        self.assertGreater(backend.find_unfinished_render(self.generator.app_dir)["done"], 0)
+        self.render("full.mp4", [(float(i), i + 0.5, 0.5) for i in range(10)])
+
+    @unittest.skipUnless(os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0, "folder permissions")
+    def test_unwritable_folder_is_reported_before_the_work(self):
+        folder = self.dir / "readonly"
+        folder.mkdir()
+        folder.chmod(0o500)
+        self.addCleanup(folder.chmod, 0o700)
+        encoded = self.rendered_clips()
+        with self.assertRaisesRegex(RuntimeError, "Cannot write to"):
+            self.render("readonly/x.mp4", [(1.0, 2.0, 0.5)])
+        self.assertEqual(encoded, [])
+
+    @unittest.skipIf(os.name == "nt", "Windows does not let go of a file in use")
+    def test_unplugged_disks_are_named_and_nothing_is_lost(self):
+        source, away = self.dir / "usb.mkv", self.dir / "away.mkv"
+        shutil.copy2(self.ep1, source)
+        intervals = [(float(i), i + 0.8, 0.5) for i in range(10)]
+        run = self.generator.run_subprocess
+
+        def unplug(cmd, **kwargs):
+            if "-video_track_timescale" in cmd and float(cmd[cmd.index("-ss") + 1]) > 6 and source.exists():
+                source.rename(away)
+            return run(cmd, **kwargs)
+        with patch.object(self.generator, "run_subprocess", unplug), self.assertRaisesRegex(RuntimeError, "usb.mkv.*no longer available"):
+            self.render("unplugged.mp4", intervals, source=source)
+        self.assertFalse((self.dir / "unplugged.mp4").exists())
+        away.rename(source)
+        encoded = self.rendered_clips()
+        self.render("unplugged.mp4", intervals, source=source)
+        self.assertLess(len(encoded), 10)
+
+    def test_size_limit_lowers_the_bitrate_and_then_splits(self):
+        source = self.dir / "noise.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=20,noise=alls=12:allf=t", "-f", "lavfi", "-i", "sine=frequency=440:duration=20",
+               "-f", "lavfi", "-i", "sine=frequency=880:duration=20", "-map", "0", "-map", "1", "-map", "2",
+               "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-c:a", "aac", source)
+        intervals = [(float(i * 2), i * 2 + 1.5, 0.5) for i in range(10)]
+        limit = 0.0025
+        out = self.render("phone.mp4", intervals, source=source, max_size_gb=limit, audio_track_index=-1)
+        self.assertEqual(self.generator.last_outputs, [out])
+        self.assertLess(out.stat().st_size, limit * 1e9)
+        self.assertEqual(len(streams(out, "audio")), 1)
+
+        self.render("small.mp4", intervals, source=source, max_size_gb=0.0006, export_timeline_xml=True)
+        parts = self.generator.last_outputs
+        self.assertEqual([p.name for p in parts], [f"small_part{n}.mp4" for n in range(1, len(parts) + 1)])
+        self.assertGreater(len(parts), 1)
+        self.assertEqual(sum(len(frame_times(p)) for p in parts), 10 * 36)
+        for part in parts:
+            sound = float(streams(part, "audio")[0]["duration"])
+            self.assertAlmostEqual(sound, float(streams(part, "video")[0]["duration"]), delta=0.03)
+            self.assertLess(part.stat().st_size, 0.0006e9 * 1.05)
+            self.assertTrue(part.with_suffix(".edl").exists())
 
     def test_black_bars_missing_from_one_sample_are_not_cropped(self):
         ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x240:r=24:d=10", "-vf",
@@ -271,11 +416,36 @@ class TestCommandLine(unittest.TestCase):
             [sys.executable, str(CLI), "-v", str(self.video), "-o", str(self.dir / "t.mp4"), "--json-stream",
              "--intervals-json-file", str(self.intervals_file(clips))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         deadline = time.time() + 40
-        while not list(self.dir.glob("scenepack_tmp_*/chunk_*")) and time.time() < deadline:
+        while not list(self.dir.glob("scenepack_tmp_*/clip_*")) and time.time() < deadline:
             time.sleep(0.05)
         process.send_signal(signal.SIGTERM)
         self.assertEqual(process.wait(15), -signal.SIGTERM)
         self.assertEqual(list(self.dir.glob("scenepack_tmp_*")), [])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX signals")
+    def test_render_can_be_resumed_after_the_app_went_away(self):
+        clips = [{"source": str(self.video), "start": i % 4 + i / 100, "end": i % 4 + 2, "avg_x": 0.5} for i in range(16)]
+        process = subprocess.Popen(
+            [sys.executable, str(CLI), "-v", str(self.video), "-o", str(self.dir / "r.mp4"), "--json-stream",
+             "--intervals-json-file", str(self.intervals_file(clips))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 40
+        while len(list(self.dir.glob("scenepack_tmp_*/clip_*.json"))) < 3 and time.time() < deadline:
+            time.sleep(0.02)
+        process.send_signal(signal.SIGHUP)
+        self.assertEqual(process.wait(15), -signal.SIGHUP)
+        job = self.run_cli("--unfinished")[1][0]["job"]
+        self.assertGreaterEqual(job["done"], 3)
+        self.assertEqual(job["total"], 16)
+        away = self.video.with_name("away.mp4")
+        self.video.rename(away)
+        result, events = self.run_cli("--resume")
+        self.assertIn("not found", [e for e in events if e["type"] == "error"][0]["message"])
+        away.rename(self.video)
+        result, events = self.run_cli("--resume")
+        done = [e for e in events if e["type"] == "render_complete"]
+        self.assertEqual([e["parts"] for e in done], [[str(self.dir.resolve() / "r.mp4")]], result.stderr[-500:])
+        self.assertTrue(any("from the previous attempt" in e.get("message", "") and e["message"].startswith("Took") for e in events))
+        self.assertIsNone(self.run_cli("--unfinished")[1][0]["job"])
 
 
 class TestTimelineFiles(unittest.TestCase):
@@ -386,6 +556,40 @@ class TestGalleryReferences(unittest.TestCase):
 
 
 class TestSmallHelpers(unittest.TestCase):
+    def test_ffmpeg_download_is_verified_and_the_same_as_in_the_package(self):
+        script = (CLI.parent / "FocusMac" / "build_standalone_dmg.sh").read_text(encoding="utf-8")
+        self.assertIn(backend.FFMPEG_MACOS_ARM64_URL, script)
+        for checksum in backend.FFMPEG_MACOS_ARM64_SHA256.values():
+            self.assertIn(checksum, script)
+        with tempfile.TemporaryDirectory() as tmp:
+            source, generator = Path(tmp) / "download", ScenePackGenerator()
+            source.mkdir()
+            sums = {}
+            for name in ("ffmpeg", "ffprobe"):
+                with zipfile.ZipFile(source / f"{name}.zip", "w") as archive:
+                    archive.writestr(name, f"fake {name}")
+                sums[name] = hashlib.sha256((source / f"{name}.zip").read_bytes()).hexdigest()
+            generator.bin_dir = Path(tmp) / "bin"
+            generator.ffmpeg_path, generator.ffprobe_path = generator.bin_dir / "ffmpeg", generator.bin_dir / "ffprobe"
+            with patch.object(backend.shutil, "which", return_value=None), patch.object(backend.platform, "machine", return_value="arm64"), \
+                 patch.object(backend.PlatformManager, "is_macos", return_value=True), patch.object(backend.PlatformManager, "is_windows", return_value=False), \
+                 patch.object(backend, "FFMPEG_MACOS_ARM64_URL", source.as_uri()):
+                with self.assertRaisesRegex(RuntimeError, "not the expected one"):
+                    generator._check_and_download_ffmpeg()
+                self.assertFalse(generator.ffmpeg_path.exists())
+                with patch.object(backend, "FFMPEG_MACOS_ARM64_SHA256", sums):
+                    generator._check_and_download_ffmpeg()
+            self.assertEqual(generator.ffprobe_path.read_text(), "fake ffprobe")
+
+    def test_character_names_never_break_the_file_name(self):
+        name = backend.generate_scene_standard_filename
+        for character in ("AC/DC", "../../etc", "L: <Kira>?", "a" * 300, "夜" * 200, "con."):
+            result = name("Show - 01", character_name=character)
+            self.assertNotRegex(result, r'[<>:"/\\\\|?*]')
+            self.assertLessEqual(len(result.encode("utf-8")), 210)
+            self.assertTrue(result.endswith(".mp4"))
+        self.assertTrue(name("Show - 01", character_name="夜神月").startswith("夜神月 - "))
+
     def test_frame_rates_are_exact(self):
         for fps, expected in ((23.976, "24000/1001"), (23.976023976, "24000/1001"), (29.97, "30000/1001"), (59.94, "60000/1001"), (24.0, "24"), (12.5, "25/2")):
             self.assertEqual(str(backend.fps_to_fraction(fps)), expected)

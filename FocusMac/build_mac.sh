@@ -71,6 +71,7 @@ fi
 # Copy Python backend scripts and AI models
 cp "${ROOT_DIR}/scenepack_generator.py" "${APP_BUNDLE}/Contents/Resources/"
 cp "${ROOT_DIR}/scenepack_generator_backend.py" "${APP_BUNDLE}/Contents/Resources/"
+cp "${ROOT_DIR}/scenepack_analysis.py" "${APP_BUNDLE}/Contents/Resources/"
 if [ -d "${ROOT_DIR}/models" ]; then
     cp -r "${ROOT_DIR}/models" "${APP_BUNDLE}/Contents/Resources/"
     echo "Bundled models/ -> Resources"
@@ -114,9 +115,9 @@ cat << 'EOF' > "${APP_BUNDLE}/Contents/Info.plist"
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.4.5</string>
+    <string>2.4.6</string>
     <key>CFBundleVersion</key>
-    <string>245</string>
+    <string>246</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>

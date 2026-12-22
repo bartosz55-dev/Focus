@@ -34,8 +34,11 @@ from scenepack_generator_backend import (
     get_changelog_text, get_app_dir, parse_video_paths, natural_sort_key,
     SleepInhibitor, PresetManager, generate_scene_standard_filename,
     ThreadOptimizer, SystemTelemetry, TRANSLATIONS,
-    apply_container_extension, get_app_support_dir, write_json_atomic
+    apply_container_extension, get_app_support_dir, write_json_atomic,
+    discard_unfinished_render, find_unfinished_render, SCAN_CHECKPOINT_NAME
 )
+from scenepack_analysis import select_clips
+from scenepack_generator_selection_qt import CharacterMenuButton, ClipSelectionPanel, FlowLayout, ResumeBar, TrimDialog, character_name, rating_text, text as selection_text
 from scenepack_generator_workers_qt import (
     QtLogHandler, QtQueueProxy, ScanWorker, RenderWorker, GalleryScanWorker, AudioTrackWorker, ThumbnailWorker
 )
@@ -224,63 +227,6 @@ class ToastNotification(QFrame):
         self.anim.setEasingCurve(QEasingCurve.InQuad)
         self.anim.finished.connect(self.hide)
         self.anim.start()
-
-class MiniPreviewDialog(QDialog):
-    """Mini-preview dialog showing segment preview information and option to play."""
-    def __init__(self, parent, video_path: str, start_sec: float, end_sec: float):
-        super().__init__(parent)
-        self.setWindowTitle(f"Clip Preview ({start_sec:.2f}s - {end_sec:.2f}s)")
-        self.setMinimumSize(440, 260)
-        self.video_path = video_path
-        self.start_sec = start_sec
-        self.end_sec = end_sec
-
-        layout = QVBoxLayout(self)
-        
-        lbl_info = QLabel(f"<b>Video:</b> {Path(video_path).name}<br><b>Segment:</b> {start_sec:.2f}s to {end_sec:.2f}s (Duration: {end_sec - start_sec:.2f}s)")
-        lbl_info.setWordWrap(True)
-        layout.addWidget(lbl_info)
-
-        self.lbl_frame = QLabel()
-        self.lbl_frame.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_frame.setFixedHeight(150)
-        layout.addWidget(self.lbl_frame)
-
-        self._load_preview_frame()
-
-        btn_layout = QHBoxLayout()
-        btn_play = QPushButton("▶️ Play Video in System Player")
-        btn_play.clicked.connect(self._play_video)
-        btn_close = QPushButton("Close")
-        btn_close.clicked.connect(self.accept)
-        btn_layout.addWidget(btn_play)
-        btn_layout.addWidget(btn_close)
-        layout.addLayout(btn_layout)
-
-    def _load_preview_frame(self):
-        try:
-            cap = cv2.VideoCapture(self.video_path)
-            cap.set(cv2.CAP_PROP_POS_MSEC, int(self.start_sec * 1000.0))
-            ret, frame = cap.read()
-            cap.release()
-
-            if ret and frame is not None:
-                h, w = frame.shape[:2]
-                new_w = 320
-                new_h = int(h * (new_w / w))
-                frame_resized = cv2.resize(frame, (new_w, new_h))
-                rgb = cv2.cvtColor(frame_resized, cv2.COLOR_BGR2RGB)
-                qimg = QImage(rgb.data, new_w, new_h, new_w * 3, QImage.Format.Format_RGB888).copy()
-                self.lbl_frame.setPixmap(QPixmap.fromImage(qimg))
-            else:
-                self.lbl_frame.setText("Preview frame unavailable")
-        except Exception as e:
-            logging.error(f"Failed to load preview frame: {e}")
-            self.lbl_frame.setText("Preview frame unavailable")
-
-    def _play_video(self):
-        if self.video_path and os.path.exists(self.video_path):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(self.video_path))
 
 class PreferencesDialog(QDialog):
     """
@@ -653,6 +599,7 @@ class FocusApp(QMainWindow):
         self.selected_ref_data = None
         self.scanned_intervals: List[Tuple[float, float, float]] = []
         self.review_checkboxes: List[Tuple[Tuple[float, float, float], QCheckBox]] = []
+        self.clip_ratings: List[dict] = []
 
         # Threading workers
         self.queue_proxy = QtQueueProxy()
@@ -773,6 +720,7 @@ class FocusApp(QMainWindow):
             "snap_to_shots": self.chk_snap_cuts.isChecked(),
             "audio_normalize": self.chk_audio_normalize.isChecked(),
             "deinterlace": self.chk_deinterlace.isChecked(),
+            **self.selection_panel.values(),
             "prevent_sleep": self.prevent_sleep_enabled,
             "tuning_is_automatic": self.tuning_is_automatic,
             "theme": self.current_theme,
@@ -977,7 +925,7 @@ class FocusApp(QMainWindow):
 
         # 1. Quick Presets Toolbar & Custom Presets Hub
         self.presets_card = ModernCard(self)
-        presets_layout = QHBoxLayout(self.presets_card)
+        presets_layout = FlowLayout(self.presets_card)
         presets_layout.setContentsMargins(14, 10, 14, 10)
         presets_layout.setSpacing(8)
 
@@ -1001,6 +949,11 @@ class FocusApp(QMainWindow):
         self.btn_preset_draft = QPushButton(get_translation(self.current_lang, "preset_draft"))
         self.btn_preset_draft.clicked.connect(lambda: self._apply_smart_preset("draft"))
         presets_layout.addWidget(self.btn_preset_draft)
+
+        self.btn_preset_phone = QPushButton(selection_text(self.current_lang, "phone"))
+        self.btn_preset_phone.setToolTip(selection_text(self.current_lang, "size_tip"))
+        self.btn_preset_phone.clicked.connect(self._apply_phone_preset)
+        presets_layout.addWidget(self.btn_preset_phone)
 
         presets_layout.addSpacing(10)
 
@@ -1031,7 +984,7 @@ class FocusApp(QMainWindow):
         files_layout.setSpacing(10)
 
         # Row 1: Video selection + Folder + Clear + Master/Separate output mode
-        top_v_row = QHBoxLayout()
+        top_v_row = FlowLayout()
         self.btn_select_video = QPushButton(f"📁 {get_translation(self.current_lang, 'sel_video')}")
         self.btn_select_video.setObjectName("AccentBtn")
         self.btn_select_video.clicked.connect(self.select_video)
@@ -1091,6 +1044,11 @@ class FocusApp(QMainWindow):
         ref_btn_box.addWidget(self.btn_add_image)
         ref_btn_box.addWidget(self.btn_clear_image)
 
+        self.btn_characters = CharacterMenuButton(self.current_lang, self._current_reference)
+        self.btn_characters.setFixedHeight(36)
+        self.btn_characters.chosen.connect(self._use_saved_character)
+        ref_btn_box.addWidget(self.btn_characters)
+
         self.lbl_image_path = QLabel(get_translation(self.current_lang, "no_image"))
         self.lbl_image_path.setObjectName("PathLabel")
         self.lbl_image_path.setMinimumHeight(38)
@@ -1144,7 +1102,7 @@ class FocusApp(QMainWindow):
         lbl_timing_sub.setObjectName("SubText")
         timing_layout.addWidget(lbl_timing_sub)
 
-        timing_row = QHBoxLayout()
+        timing_row = FlowLayout()
         timing_row.setSpacing(14)
 
         # Pad Before
@@ -1222,7 +1180,7 @@ class FocusApp(QMainWindow):
         lbl_detect_sub.setObjectName("SubText")
         detect_layout.addWidget(lbl_detect_sub)
 
-        detect_row = QHBoxLayout()
+        detect_row = FlowLayout()
         detect_row.setSpacing(16)
 
         # Frame Skip
@@ -1298,7 +1256,7 @@ class FocusApp(QMainWindow):
         detect_layout.addLayout(detect_row)
 
         # Codec & Container Row
-        codec_row = QHBoxLayout()
+        codec_row = FlowLayout()
         codec_row.setSpacing(16)
 
         # Video Codec
@@ -1371,7 +1329,7 @@ class FocusApp(QMainWindow):
         lbl_audio_sub.setObjectName("SubText")
         audio_layout.addWidget(lbl_audio_sub)
 
-        vad_row = QHBoxLayout()
+        vad_row = FlowLayout()
         vad_row.setSpacing(14)
         self.chk_vad = QCheckBox(get_translation(self.current_lang, "vad_enable"))
         self.chk_vad.setChecked(self.settings.get("vad_enabled", True))
@@ -1428,7 +1386,7 @@ class FocusApp(QMainWindow):
         lbl_auto_sub.setObjectName("SubText")
         auto_layout.addWidget(lbl_auto_sub)
 
-        intro_box = QHBoxLayout()
+        intro_box = FlowLayout()
         intro_box.setSpacing(12)
         self.chk_skip_intro = QCheckBox(get_translation(self.current_lang, "skip_intro_enable"))
         self.chk_skip_intro.setChecked(self.settings.get("skip_intro", True))
@@ -1487,7 +1445,7 @@ class FocusApp(QMainWindow):
         auto_layout.addLayout(intro_box)
 
         # Row 2: NLE Export & Footage Conditioning Options
-        export_opts_box = QHBoxLayout()
+        export_opts_box = FlowLayout()
         export_opts_box.setSpacing(14)
 
         self.chk_auto_crop = QCheckBox(get_translation(self.current_lang, "auto_crop_enable"))
@@ -1522,6 +1480,12 @@ class FocusApp(QMainWindow):
 
         export_opts_box.addStretch()
         auto_layout.addLayout(export_opts_box)
+
+        # Row 3: which clips to keep, and how large the file may get
+        self.selection_panel = ClipSelectionPanel(self.current_lang, self.settings)
+        self.selection_panel.settings_changed.connect(self.save_current_settings)
+        self.selection_panel.rules_changed.connect(self._apply_selection_rules)
+        auto_layout.addWidget(self.selection_panel)
 
         # Editor Compatibility Badge Row
         compat_row = QHBoxLayout()
@@ -1604,6 +1568,12 @@ class FocusApp(QMainWindow):
 
         self.gen_content_layout.addWidget(self.action_card)
 
+        self.resume_bar = ResumeBar(self.current_lang)
+        self.resume_bar.resumed.connect(self.resume_render)
+        self.resume_bar.discarded.connect(self.discard_unfinished)
+        self.resume_bar.show_job(find_unfinished_render())
+        self.gen_content_layout.addWidget(self.resume_bar)
+
         # 5. Review Results Card (hidden initially until scan complete)
         self.review_card = ModernCard(self)
         self.review_card.setVisible(False)
@@ -1628,16 +1598,19 @@ class FocusApp(QMainWindow):
         rev_head.addWidget(self.btn_deselect_all)
         rev_layout.addLayout(rev_head)
 
-        self.table_review = QTableWidget(0, 6)
-        self.table_review.setHorizontalHeaderLabels(["Include", "Thumbnail", "Start Time", "End Time", "Duration (s)", "Mini-Preview"])
+        self.table_review = QTableWidget(0, 7)
+        self.table_review.setHorizontalHeaderLabels(["Include", "Thumbnail", "Start Time", "End Time", "Duration (s)", "Score", "Preview / Trim"])
         self.table_review.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.table_review.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.table_review.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
         self.table_review.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
         self.table_review.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
         self.table_review.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        self.table_review.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeToContents)
         self.table_review.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table_review.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        # Only the start and end cells are editable, see _on_show_review_checklist
+        self.table_review.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
+        self.table_review.itemChanged.connect(self._on_time_cell_edited)
         self.table_review.setFixedHeight(220)
         rev_layout.addWidget(self.table_review)
 
@@ -2289,8 +2262,15 @@ class FocusApp(QMainWindow):
                 get_translation(lang_name, "th_thumb"),
                 get_translation(lang_name, "th_start"),
                 get_translation(lang_name, "th_end"),
-                get_translation(lang_name, "th_duration")
+                get_translation(lang_name, "th_duration"),
+                selection_text(lang_name, "score"),
+                selection_text(lang_name, "trim")
             ])
+        for widget in ("selection_panel", "btn_characters", "resume_bar"):
+            if hasattr(self, widget):
+                getattr(self, widget).set_language(lang_name)
+        if hasattr(self, "btn_preset_phone"):
+            self.btn_preset_phone.setText(selection_text(lang_name, "phone"))
 
         if hasattr(self, "combo_aspect"):
             self.combo_aspect.blockSignals(True)
@@ -2516,10 +2496,12 @@ class FocusApp(QMainWindow):
 
         if len(unique_paths) == 1:
             p_obj = Path(unique_paths[0])
-            self.lbl_image_path.setText(f"👤 {p_obj.name}")
+            shown = character_name(str(p_obj))
+            shown = p_obj.name if shown == p_obj.stem else shown
+            self.lbl_image_path.setText(f"👤 {shown}")
             self.lbl_image_path.setToolTip(str(p_obj))
             if show_toast:
-                self.toast.show_toast(f"Reference face: {p_obj.name}", "👤", 3000)
+                self.toast.show_toast(f"Reference face: {shown}", "👤", 3000)
         else:
             count = len(unique_paths)
             tmpl = get_translation(self.current_lang, "ref_faces_selected")
@@ -2636,7 +2618,8 @@ class FocusApp(QMainWindow):
                 self.video_path_str = ";".join(sources)
                 self.lbl_video_path.setText(f"{len(sources)} video(s) linked from scan")
 
-            self._on_show_review_checklist(clips, [None] * len(clips))
+            ratings = [item for item in raw_list if isinstance(item, dict) and item.get("score") is not None]
+            self._on_show_review_checklist(clips, [None] * len(clips), ratings if len(ratings) == len(clips) else None)
             self._load_thumbnails(clips)
             self.toast.show_toast(f"Loaded {len(clips)} scene(s) from scan file!", "📁", 3500)
             logging.info(f"Loaded {len(clips)} intervals from {file_path}")
@@ -2707,6 +2690,7 @@ class FocusApp(QMainWindow):
             self.btn_generate.setText(self._button_text("generate"))
             self.btn_render.setText(self._button_text("btn_render"))
             self._release_sleep_lock()
+            self.resume_bar.show_job(find_unfinished_render())
 
     def cancel_current_job(self):
         self.is_batch_running = False
@@ -2735,7 +2719,52 @@ class FocusApp(QMainWindow):
             self.start_scan()
 
     def _character_name(self) -> str:
-        return Path(self.image_path_str.split(";")[0].strip()).stem if self.image_path_str else ""
+        return character_name(self.image_path_str.split(";")[0].strip()) if self.image_path_str else ""
+
+    def _current_reference(self) -> Optional[Tuple[str, str]]:
+        """The reference that would be saved in the character library: image and detection mode."""
+        path = self.image_path_str.split(";")[0].strip()
+        if not path and isinstance(self.selected_ref_data, dict):
+            path = str(self.selected_ref_data.get("crop_path") or "")
+        return (path, self.current_mode) if path and os.path.isfile(path) else None
+
+    @Slot(str, str)
+    def _use_saved_character(self, image: str, mode: str):
+        if mode in ("Anime", "Real Faces") and mode != self.current_mode:
+            self._on_mode_switched(mode)
+        self.set_reference_images([image])
+
+    def _apply_selection_rules(self):
+        """Checks exactly the clips the rules ask for. Scans without ratings are left alone."""
+        if not self.clip_ratings:
+            return
+        lengths = [float(interval[-2]) - float(interval[-3]) for interval, _ in self.review_checkboxes]
+        for (_, box), keep in zip(self.review_checkboxes, select_clips(self.clip_ratings, lengths, **self.selection_panel.rules())):
+            box.setChecked(keep)
+
+    def resume_render(self):
+        job = find_unfinished_render()
+        if job is None or (self.render_worker and self.render_worker.isRunning()) or (self.scan_worker and self.scan_worker.isRunning()):
+            self.resume_bar.show_job(job)
+            return
+        if job["missing"]:
+            QMessageBox.warning(self, "Focus", f"Source video not found:\n{job['missing'][0]}\n\nConnect the drive to continue; the finished clips are kept.")
+            return
+        clips = [(clip["source"], clip["start"], clip["end"], clip["avg_x"]) for clip in job["clips"]]
+        options = dict(job["options"])
+        self.output_path_str = job["output"]
+        self.lbl_output_path.setText(Path(job["output"]).name)
+        self._set_busy(True)
+        self.resume_bar.show_job(None)
+        self._acquire_sleep_lock("Rendering Video Clips")
+        self.render_worker = RenderWorker(
+            ScenePackGenerator(log_queue=self.queue_proxy, mode=self.current_mode), clips[0][0], clips, job["output"],
+            options.pop("aspect_ratio"), self.queue_proxy, **options)
+        self.render_worker.start()
+
+    def discard_unfinished(self):
+        discard_unfinished_render()
+        self.resume_bar.show_job(None)
 
     def start_scan(self):
         valid_paths = self.get_input_video_paths()
@@ -2786,7 +2815,9 @@ class FocusApp(QMainWindow):
             self.chk_skip_intro.isChecked(), self.chk_skip_outro.isChecked(), self.combo_intro_mode.currentText(), intro_duration,
             snap_to_shots=self.chk_snap_cuts.isChecked(),
             tolerance=float(self.settings.get("tolerance", 0.6)),
-            audio_track_index=self.combo_audio_track.currentData() or 0
+            audio_track_index=self.combo_audio_track.currentData() or 0,
+            selection=self.selection_panel.rules() if self.selection_panel.rates_clips else None,
+            companion_image=self.selection_panel.companion or None
         )
         self.queue_proxy.put(("log", f"[HARDWARE] {ThreadOptimizer.get_hardware_summary()}"))
         self.scan_worker.start()
@@ -2834,8 +2865,10 @@ class FocusApp(QMainWindow):
             auto_crop_black_bars=self.chk_auto_crop.isChecked(),
             export_timeline_xml=self.chk_export_xml.isChecked(),
             audio_normalize=self.chk_audio_normalize.isChecked(),
-            deinterlace=self.chk_deinterlace.isChecked()
+            deinterlace=self.chk_deinterlace.isChecked(),
+            max_size_gb=self.selection_panel.max_size_gb
         )
+        self.resume_bar.show_job(None)
         self.queue_proxy.put(("log", f"[HARDWARE] {ThreadOptimizer.get_hardware_summary()}"))
         self.render_worker.start()
 
@@ -2968,6 +3001,8 @@ class FocusApp(QMainWindow):
                 combo.setCurrentIndex(position)
         if "aspect" in preset:
             self.combo_aspect.setCurrentIndex(self._aspect_index(preset["aspect"]))
+        if "rate_clips" in preset:
+            self.selection_panel.load(preset)
         if "vad_threshold" in preset:
             threshold = float(preset["vad_threshold"])
             self.slider_speaker.setValue(round(threshold if threshold > 1 else threshold * 100))
@@ -3015,6 +3050,7 @@ class FocusApp(QMainWindow):
             "container_format": self.combo_container.currentText(),
             "intro_mode": self.combo_intro_mode.currentText(),
             "vad_threshold": self.slider_speaker.value(),
+            **self.selection_panel.values(),
         })
         if PresetManager.save_preset(clean_name, preset_data):
             self._refresh_custom_presets_combo()
@@ -3044,6 +3080,20 @@ class FocusApp(QMainWindow):
     def _set_all_review_clips(self, checked: bool):
         for _, chk in self.review_checkboxes:
             chk.setChecked(checked)
+
+    def _apply_phone_preset(self):
+        """Phone editors play every sound track at once and choke on huge files."""
+        self.selection_panel.load({**self.selection_panel.values(), "max_size_gb": 4.0})
+        for combo, wanted in ((self.combo_video_codec, "H.264"), (self.combo_container, "MP4")):
+            position = combo.findText(wanted, Qt.MatchFlag.MatchContains)
+            exact = next((i for i in range(combo.count()) if combo.itemText(i).startswith(wanted)), position)
+            if exact >= 0:
+                combo.setCurrentIndex(exact)
+        self.combo_export_quality.setCurrentIndex(0)
+        if self.combo_audio_track.currentData() == -1:
+            self.combo_audio_track.setCurrentIndex(0)
+        self.save_current_settings()
+        self.toast.show_toast("CapCut: MP4 up to 4 GB with one sound track", "📱")
 
     def _apply_smart_preset(self, preset_type: str):
         presets = {
@@ -3223,12 +3273,14 @@ class FocusApp(QMainWindow):
         self.lbl_eta.setText(msg)
         QMessageBox.information(self, "Character Selected", msg)
 
-    def _on_show_review_checklist(self, intervals: list, thumbnails: list):
+    def _on_show_review_checklist(self, intervals: list, thumbnails: list, ratings: Optional[list] = None):
         self.lbl_episode_badge.setVisible(False)
         self.episode_progress_bar.setVisible(False)
 
         self.scanned_intervals = intervals
         self.review_checkboxes = []
+        self.clip_ratings = ratings if ratings and len(ratings) == len(intervals) else []
+        self.table_review.blockSignals(True)
         self.table_review.setRowCount(0)
         self.table_review.setRowCount(len(intervals))
 
@@ -3248,7 +3300,7 @@ class FocusApp(QMainWindow):
             chk_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
             chk_layout.setContentsMargins(0, 0, 0, 0)
             chk = QCheckBox()
-            chk.setChecked(True)
+            chk.setChecked(bool(self.clip_ratings[idx].get("selected", True)) if self.clip_ratings else True)
             chk_layout.addWidget(chk)
             self.table_review.setCellWidget(idx, 0, chk_widget)
             self.review_checkboxes.append((item, chk))
@@ -3268,14 +3320,21 @@ class FocusApp(QMainWindow):
                 cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 if column == 2:
                     cell.setToolTip(f"Source File: {Path(v_src).name}")
+                if column == 4:
+                    cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self.table_review.setItem(idx, column, cell)
 
-            # Col 5: Mini-Preview Button
-            btn_prev = QPushButton("▶️ Preview")
-            btn_prev.setFixedWidth(85)
-            btn_prev.clicked.connect(lambda chk=False, src=v_src, s=start, e=end: self._open_mini_preview(s, e, src_video=src))
-            self.table_review.setCellWidget(idx, 5, btn_prev)
+            rating = QTableWidgetItem(rating_text(self.current_lang, self.clip_ratings[idx]) if self.clip_ratings else "")
+            rating.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            rating.setFlags(rating.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self.table_review.setItem(idx, 5, rating)
 
+            btn_prev = QPushButton("▶️ Preview")
+            btn_prev.setMinimumWidth(115)
+            btn_prev.clicked.connect(lambda chk=False, row=idx: self._open_mini_preview(row))
+            self.table_review.setCellWidget(idx, 6, btn_prev)
+
+        self.table_review.blockSignals(False)
         self.review_card.setVisible(True)
         self.lbl_eta.setText(f"Scan complete! Review {len(intervals)} clip(s) below and click Render.")
 
@@ -3283,17 +3342,65 @@ class FocusApp(QMainWindow):
             QTimer.singleShot(500, self.start_render)
             return
         self._set_busy(False)
-        if self.sender() is self.queue_proxy and self.chk_auto_render.isChecked() and intervals:
+        if self.sender() is self.queue_proxy and self.chk_auto_render.isChecked() and any(chk.isChecked() for _, chk in self.review_checkboxes):
             self.toast.show_toast("Auto-render enabled: rendering all detected clips...", "⚡", 2500)
             QTimer.singleShot(600, self.start_render)
 
-    def _open_mini_preview(self, start_sec: float, end_sec: float, src_video: Optional[str] = None):
-        target_video = src_video if src_video and os.path.exists(src_video) else self.video_path_str
-        if not target_video or not os.path.exists(target_video):
+    def _open_mini_preview(self, row: int):
+        interval = self.review_checkboxes[row][0]
+        source = str(interval[0]) if len(interval) >= 4 and os.path.exists(str(interval[0])) else self.video_path_str
+        if not source or not os.path.exists(source):
             QMessageBox.warning(self, "No Video", "Video file unavailable for preview.")
             return
-        dlg = MiniPreviewDialog(self, target_video, start_sec, end_sec)
-        dlg.exec()
+        start, end = float(interval[-3]), float(interval[-2])
+        dialog = TrimDialog(self, source, start, end, self.current_lang,
+                            on_play=lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(source)))
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.times() != (round(start, 2), round(end, 2)):
+            self._set_clip_times(row, *dialog.times())
+
+    def _on_time_cell_edited(self, cell: QTableWidgetItem):
+        """Start or end typed directly into the table."""
+        row, column = cell.row(), cell.column()
+        if column not in (2, 3) or row >= len(self.review_checkboxes):
+            return
+        interval = self.review_checkboxes[row][0]
+        start, end = float(interval[-3]), float(interval[-2])
+        try:
+            value = self._parse_number(cell.text().rstrip("s "), 0.0)
+        except ValueError:
+            value = None
+        if value is not None:
+            start, end = (value, end) if column == 2 else (start, value)
+        self._set_clip_times(row, start, end)
+
+    def _set_clip_times(self, row: int, start: float, end: float):
+        """Moves the edges of a clip; impossible times put the old ones back."""
+        interval, box = self.review_checkboxes[row]
+        old_start, old_end = float(interval[-3]), float(interval[-2])
+        if start < 0 or end - start < 0.1:
+            start, end = old_start, old_end
+        self.review_checkboxes[row] = ((*interval[:-3], start, end, interval[-1]), box)
+        self.scanned_intervals = [clip for clip, _ in self.review_checkboxes]
+        self.table_review.blockSignals(True)
+        for column, value in ((2, start), (3, end), (4, end - start)):
+            self.table_review.item(row, column).setText(f"{value:.2f}s")
+        self.table_review.blockSignals(False)
+        if (start, end) != (old_start, old_end):
+            self._save_reviewed_clips()
+
+    def _save_reviewed_clips(self):
+        """Puts corrected clips back into the saved scan, so they are not lost with the window."""
+        clips = []
+        for index, (interval, box) in enumerate(self.review_checkboxes):
+            source = str(interval[0]) if len(interval) >= 4 else str(self.get_input_video_paths()[0])
+            clips.append({**(self.clip_ratings[index] if self.clip_ratings else {}), "source": source, "start": float(interval[-3]),
+                          "end": float(interval[-2]), "avg_x": float(interval[-1]), "selected": box.isChecked()})
+        try:
+            folder = get_app_support_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(folder / SCAN_CHECKPOINT_NAME, {"intervals_count": len(clips), "intervals": clips})
+        except OSError as e:
+            logging.warning(f"The corrected clips could not be saved: {e}")
 
     def copy_diagnostics(self):
         diag_text = (
@@ -3307,12 +3414,17 @@ class FocusApp(QMainWindow):
         QApplication.clipboard().setText(diag_text)
         self.toast.show_toast("Diagnostics copied to clipboard!", "📋")
 
-    def _on_render_complete(self, out_path: str):
+    def _on_render_complete(self, out_path: str, parts: int = 1):
         self.progress_bar.setValue(1000)
+        first_file = out_path
+        if parts > 1 and self.output_path_str:
+            # The next render starts from the chosen name again, not from "..._part1"
+            out_path = str(Path(self.output_path_str).with_suffix(Path(out_path).suffix))
         self.output_path_str = out_path
         self.lbl_output_path.setText(Path(out_path).name)
         self.finished_outputs.add(out_path)
-        self.lbl_eta.setText(f"Rendering complete! Saved to: {Path(out_path).name}")
+        saved = Path(first_file).name + (f" and {parts - 1} more part(s)" if parts > 1 else "")
+        self.lbl_eta.setText(f"Rendering complete! Saved to: {saved}")
         if self.settings.get("play_sound", True):
             QApplication.beep()
         if self.is_batch_running:
@@ -3321,9 +3433,9 @@ class FocusApp(QMainWindow):
             return
         self._set_busy(False)
         if self.current_lang == "Polski":
-            QMessageBox.information(self, "Sukces", f"Scenepack został pomyślnie wyrenderowany i zapisany do:\n{out_path}")
+            QMessageBox.information(self, "Sukces", f"Scenepack został pomyślnie wyrenderowany i zapisany do:\n{first_file}" + (f"\n(części: {parts})" if parts > 1 else ""))
         else:
-            QMessageBox.information(self, "Success", f"Scenepack successfully rendered and saved to:\n{out_path}")
+            QMessageBox.information(self, "Success", f"Scenepack successfully rendered and saved to:\n{first_file}" + (f"\n({parts} parts)" if parts > 1 else ""))
 
     def _on_error_msg(self, err: str):
         if self.is_batch_running:
@@ -3355,7 +3467,10 @@ class FocusApp(QMainWindow):
         # Cancel everything first, then wait: a thread that outlives its object aborts the whole process
         for worker in workers:
             if worker and worker.isRunning():
-                worker.cancel()
+                if worker is self.render_worker:
+                    worker.cancel(keep_finished=True)
+                else:
+                    worker.cancel()
         for worker in workers:
             if worker and worker.isRunning():
                 worker.wait(10000)

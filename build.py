@@ -47,6 +47,14 @@ args = [
     f'--add-data=models{sep}models',
 ]
 
+# License texts of everything in the package
+import importlib.util
+_spec = importlib.util.spec_from_file_location("collect_licenses", Path("scripts") / "collect_licenses.py")
+_licenses = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_licenses)
+_licenses.collect(Path("build_licenses"))
+args.append(f'--add-data=build_licenses{sep}licenses')
+
 if Path("bin").exists():
     args.append(f'--add-data=bin{sep}bin')
 
@@ -120,9 +128,9 @@ PyInstaller.__main__.run(args)
 
 # Clean up temporary build artifacts
 print("\nCleaning up temporary build directories and spec files...")
-build_dir = Path("build")
-if build_dir.exists():
-    shutil.rmtree(build_dir, ignore_errors=True)
+for build_dir in (Path("build"), Path("build_licenses")):
+    if build_dir.exists():
+        shutil.rmtree(build_dir, ignore_errors=True)
 
 for spec_file in Path(".").glob("*.spec"):
     try:

@@ -859,6 +859,24 @@ private func loadAllChangelog(lang: String) -> [ChangelogItem] {
 
 private let fallbackChangelogEntries: [ChangelogItem] = [
     ChangelogItem(
+        version: "v2.4.6",
+        date: "2026-12-22",
+        title: "Clip ratings, resumable renders and a character library",
+        points: [
+            "Clip ratings: every clip gets a score from 0 to 100 after the scan. Keep the best clips or the best minutes and change your mind without a new scan.",
+            "Solo or together: keep only clips where nobody else's face is visible, or only those with a second chosen character.",
+            "No repeats: of clips that show the same shots in recaps, flashbacks and openings only the best one stays.",
+            "No burned-in text: clips with subtitles in the picture can be left out. Clips with a channel logo are marked.",
+            "Interrupted renders can be continued after a crash, a full or unplugged disk, or closing the app. Missing disk space is reported before the render starts.",
+            "Size limit and CapCut preset: the bitrate is lowered to fit, one sound track is kept, and the file is split into parts when the picture would suffer.",
+            "Character library: save a character once and use it for other episodes in both apps.",
+            "Trimming: the start and end of a clip can be corrected in the preview, in the Qt version also in the table.",
+            "Qt window: the options wrap instead of being cut off at the right edge.",
+            "An output folder that cannot be written to and a disk that disappears are reported clearly, and special characters in a character's name no longer break the file name.",
+            "The Mac package contains FFmpeg 9.1 under the GPL, and all packages contain the license texts of third-party software."
+        ]
+    ),
+    ChangelogItem(
         version: "v2.4.5",
         date: "2026-12-22",
         title: "Faster rendering and MKV timing fix",

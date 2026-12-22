@@ -13,10 +13,13 @@ from typing import Any, Tuple, Optional
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 from scenepack_generator_backend import (
+    CharacterLibrary,
     ScenePackGenerator,
     OperationCancelled,
     PlatformManager,
     apply_container_extension,
+    discard_unfinished_render,
+    find_unfinished_render,
     make_picture_dir,
     parse_reference_image_paths,
     parse_video_paths,
@@ -83,6 +86,7 @@ class JsonStreamQueueProxy:
                 self._emit({"type": "gallery_results", "clusters": item[1]})
             elif tag == "show_review_checklist" and len(item) >= 2:
                 intervals, thumbs = item[1]
+                ratings = item[2] if len(item) > 2 else []
                 if self.thumb_dir is None and any(thumb is not None for thumb in thumbs):
                     self.thumb_dir = make_picture_dir("focus_thumbs_")
                 clips_payload = []
@@ -108,11 +112,13 @@ class JsonStreamQueueProxy:
                         "end": e,
                         "duration": round(e - s, 2),
                         "avg_x": avg_x,
-                        "thumb_path": thumb_path
+                        "thumb_path": thumb_path,
+                        **(ratings[idx] if idx < len(ratings) else {})
                     })
                 self._emit({"type": "review_ready", "clips": clips_payload})
             elif tag == "render_complete" and len(item) >= 2:
-                self._emit({"type": "render_complete", "output": str(item[1])})
+                parts = [str(part) for part in item[2]] if len(item) > 2 else [str(item[1])]
+                self._emit({"type": "render_complete", "output": str(item[1]), "parts": parts})
             elif tag == "error" and len(item) >= 2:
                 self._emit({"type": "error", "message": str(item[1])})
             elif tag == "audio_tracks" and len(item) >= 2:
@@ -127,12 +133,13 @@ def install_cancel_handlers(generator: ScenePackGenerator, watch_parent: bool = 
     """
     Turns Ctrl+C, a termination request and (optionally) the death of the parent app into an orderly cancel:
     FFmpeg children are stopped and the temporary folder, often many gigabytes, is removed.
+    When the terminal or the app goes away (hang-up) nobody decided to give the render up, so finished clips stay.
     """
     received = {"signal": None}
 
     def handle(signum, _frame):
         received["signal"] = signum
-        generator.cancel()
+        generator.cancel(keep_finished=signum == getattr(signal, "SIGHUP", None))
 
     for name in ("SIGINT", "SIGTERM", "SIGHUP"):
         if hasattr(signal, name):
@@ -144,7 +151,7 @@ def install_cancel_handlers(generator: ScenePackGenerator, watch_parent: bool = 
         def watch():
             while os.getppid() == parent:
                 time.sleep(2)
-            generator.cancel()
+            generator.cancel(keep_finished=True)
 
         threading.Thread(target=watch, daemon=True).start()
     return received
@@ -195,6 +202,19 @@ def main():
     parser.add_argument("--fps", type=float, default=None, help="Conform output framerate (e.g. 23.976, 24, 29.97, 60).")
     parser.add_argument("--prevent-sleep", action="store_true", default=False, help="Inhibit system & display sleep during processing.")
     parser.add_argument("--gallery-scan", action="store_true", help="Discover the characters in the video and save a portrait of each one.")
+    parser.add_argument("--rate-clips", action="store_true", help="Score every clip and mark solo scenes, repeats and burned-in text.")
+    parser.add_argument("--best-clips", type=int, default=0, help="Keep only this many of the best scored clips.")
+    parser.add_argument("--best-minutes", type=float, default=0.0, help="Keep the best scored clips up to this total length.")
+    parser.add_argument("--company", choices=["any", "solo", "together"], default="any", help="Keep only clips where nobody else's face is visible, or those with --with-character.")
+    parser.add_argument("--with-character", type=str, default=None, help="Image or saved name of the second character for --company together.")
+    parser.add_argument("--skip-repeats", action="store_true", help="Keep one of the clips that show the same shots (recaps, flashbacks, openings).")
+    parser.add_argument("--skip-text", action="store_true", help="Leave out clips with burned-in subtitles or captions.")
+    parser.add_argument("--save-character", type=str, default=None, metavar="NAME", help="Save the image given with -i in the character library.")
+    parser.add_argument("--list-characters", action="store_true", help="Print the character library as JSON.")
+    parser.add_argument("--max-size-gb", type=float, default=None, help="Fit the scenepack into this size; lowers the bitrate, then splits it into parts.")
+    parser.add_argument("--resume", action="store_true", help="Continue the last interrupted render with the settings it was started with.")
+    parser.add_argument("--unfinished", action="store_true", help="Print the interrupted render that can be resumed as JSON.")
+    parser.add_argument("--discard-unfinished", action="store_true", help="Delete the finished clips of the interrupted render.")
     parser.add_argument("--threads", type=int, default=None, help="Number of worker threads (default: None for auto-tuned detection).")
 
     args = parser.parse_args()
@@ -218,7 +238,31 @@ def main():
         print(json.dumps({"type": "audio_tracks", "tracks": out}))
         sys.exit(0)
 
-    if not args.video or not (args.intervals_json_file or args.image or args.gallery_scan):
+    if args.list_characters:
+        print(json.dumps({"type": "characters", "characters": CharacterLibrary.load()}, ensure_ascii=False))
+        return
+    saved = {c["name"].casefold(): c["image"] for c in CharacterLibrary.load()}
+    for option in ("image", "with_character"):
+        name = getattr(args, option)
+        if name and not os.path.exists(name):
+            setattr(args, option, saved.get(name.strip().casefold(), name))
+    if args.save_character:
+        if not args.image:
+            parser.error("--save-character needs an image, see -i")
+        print(f"Saved: {CharacterLibrary.save(args.save_character, args.image, args.mode)}")
+        return
+    if args.company == "together" and not args.with_character:
+        parser.error("--company together needs the second character, see --with-character")
+
+    if args.discard_unfinished:
+        discard_unfinished_render()
+        return
+    if args.unfinished:
+        job = find_unfinished_render()
+        print(json.dumps({"type": "unfinished_render", "job": job and {k: job[k] for k in ("output", "done", "total")}}, ensure_ascii=False))
+        return
+
+    if not args.resume and (not args.video or not (args.intervals_json_file or args.image or args.gallery_scan)):
         parser.print_help()
         sys.exit(1)
 
@@ -234,7 +278,7 @@ def main():
         if generator.is_cancelled:
             raise OperationCancelled()
     except OperationCancelled:
-        logging.info("Cancelled. Temporary files were removed.")
+        logging.info("Interrupted. Finished clips were kept, --resume continues." if generator.keep_finished else "Cancelled. Temporary files were removed.")
         if args.prevent_sleep:
             SleepInhibitor.allow_sleep()
         if received["signal"] is not None and os.name == "posix":
@@ -253,6 +297,23 @@ def main():
 
 
 def run(args: argparse.Namespace, generator: ScenePackGenerator, queue: Optional[JsonStreamQueueProxy]) -> None:
+    def report_render(result: Optional[Path]) -> None:
+        if queue:
+            queue.put(("render_complete", result, generator.last_outputs or [result]))
+        else:
+            for part in generator.last_outputs or [result]:
+                print(f"Saved: {part}")
+
+    if args.resume:
+        job = find_unfinished_render()
+        if job is None:
+            raise ValueError("There is no interrupted render to continue.")
+        if job["missing"]:
+            raise FileNotFoundError(f"Source video not found: {job['missing'][0]}. Connect the drive to continue; the finished clips are kept.")
+        clips = [(clip["source"], clip["start"], clip["end"], clip["avg_x"]) for clip in job["clips"]]
+        report_render(generator.extract_and_concat(Path(clips[0][0]), clips, Path(job["output"]), **job["options"]))
+        return
+
     video_paths = parse_video_paths(args.video)
     ext = args.container if args.container != "auto" else "mp4"
     if args.output:
@@ -301,14 +362,9 @@ def run(args: argparse.Namespace, generator: ScenePackGenerator, queue: Optional
         export_timeline_xml=args.export_xml,
         audio_normalize=args.normalize_audio,
         deinterlace=args.deinterlace,
-        export_fps=args.fps
+        export_fps=args.fps,
+        max_size_gb=args.max_size_gb
     )
-
-    def report_render(result: Optional[Path]) -> None:
-        if queue:
-            queue.put(("render_complete", result))
-        else:
-            print(f"Saved: {result}")
 
     # 2. Character gallery
     if args.gallery_scan:
@@ -359,11 +415,16 @@ def run(args: argparse.Namespace, generator: ScenePackGenerator, queue: Optional
         snap_to_shots=args.snap_cuts
     )
 
+    rules = dict(best_clips=args.best_clips, best_minutes=args.best_minutes, company=args.company,
+                 skip_repeats=args.skip_repeats, skip_text=args.skip_text)
+    selecting = args.best_clips > 0 or args.best_minutes > 0 or args.company != "any" or args.skip_repeats or args.skip_text
+    companion = parse_reference_image_paths(args.with_character) if args.with_character else None
+
     # 4. Full generation
     if not args.scan_only:
-        result = generator.generate(output_path=output_path, **scan_options, **render_options)
+        result = generator.generate(output_path=output_path, selection=rules if selecting else None, companion_image=companion, **scan_options, **render_options)
         if result is None:
-            raise RuntimeError("The character was not found, so nothing was rendered.")
+            raise RuntimeError("Nothing was rendered: the character was not found, or no clip matches the selection rules.")
         report_render(result)
         return
 
@@ -376,10 +437,14 @@ def run(args: argparse.Namespace, generator: ScenePackGenerator, queue: Optional
 
     logging.info(f"Scanning complete! Generating thumbnails for {len(normalized_intervals)} detected scene clips...")
     thumbnails = generator.extract_thumbnails(normalized_intervals)
+    ratings = []
+    if args.rate_clips or selecting:
+        reports, keep = generator.rate_and_select(video_paths, normalized_intervals, scan_options["ref_image_path"], companion, **rules)
+        ratings = [dict(report, selected=kept) for report, kept in zip(reports, keep)]
     if queue:
-        queue.put(("show_review_checklist", (normalized_intervals, thumbnails)))
+        queue.put(("show_review_checklist", (normalized_intervals, thumbnails), ratings))
     else:
-        print(json.dumps({"type": "review_ready", "intervals": normalized_intervals}))
+        print(json.dumps({"type": "review_ready", "intervals": normalized_intervals, "ratings": ratings}))
 
 
 if __name__ == "__main__":

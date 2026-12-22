@@ -112,6 +112,12 @@ public struct MediaDropZone: View {
                                     .foregroundColor(appState.accentColor)
                             }
 
+                            if let image = appState.referenceImageURLs.first ?? appState.selectedCharacterProfile.map({ URL(fileURLWithPath: $0.cropPath) }),
+                               !appState.savedCharacters.contains(where: { $0.image == image }) {
+                                SaveCharacterButton(appState: appState, image: image)
+                                    .controlSize(.mini)
+                            }
+
                             Button(action: {
                                 chooseReferenceImage(append: true)
                             }) {
@@ -134,6 +140,16 @@ public struct MediaDropZone: View {
                             .buttonStyle(.plain)
                         }
                     } else {
+                        if !appState.savedCharacters.isEmpty {
+                            Menu(appState.localized("saved_characters")) {
+                                ForEach(appState.savedCharacters) { character in
+                                    Button(character.name) { appState.useCharacter(character) }
+                                }
+                            }
+                            .font(.system(size: 10, weight: .semibold))
+                            .controlSize(.mini)
+                            .fixedSize()
+                        }
                         Button(action: { chooseReferenceImage(append: false) }) {
                             Text("Select...")
                                 .font(.system(size: 10, weight: .semibold))
@@ -178,13 +194,13 @@ public struct MediaDropZone: View {
                             Text("\(appState.referenceImageURLs.count) Reference Faces")
                                 .font(.system(size: 11, weight: .semibold))
                                 .lineLimit(1)
-                            Text(appState.referenceImageURLs.map { $0.lastPathComponent }.joined(separator: ", "))
+                            Text(appState.referenceImageURLs.map(appState.referenceName).joined(separator: ", "))
                                 .font(.system(size: 9))
                                 .foregroundColor(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         } else if let imgURL = appState.referenceImageURL {
-                            Text(imgURL.lastPathComponent)
+                            Text(appState.referenceName(imgURL))
                                 .font(.system(size: 11, weight: .semibold))
                                 .lineLimit(1)
                                 .truncationMode(.middle)

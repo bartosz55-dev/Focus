@@ -29,31 +29,36 @@ rm -f "${APP_BUNDLE}/Contents/Resources/venv"
 rm -rf "${APP_BIN_DIR}"
 mkdir -p "${APP_BIN_DIR}"
 
-# Cache directory for static binaries
-CACHE_DIR="${ROOT_DIR}/.bin_cache"
+# A GPL build without nonfree parts, so it may be passed on (see THIRD_PARTY_NOTICES.md).
+# scenepack_generator_backend.py downloads the same files when the app has no FFmpeg.
+FFMPEG_VERSION="9.1"
+FFMPEG_URL="https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1"
+FFMPEG_SHA256="1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1"
+FFPROBE_SHA256="6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd"
+CACHE_DIR="${ROOT_DIR}/.bin_cache/ffmpeg-${FFMPEG_VERSION}"
 mkdir -p "${CACHE_DIR}"
 
-if [ ! -f "${CACHE_DIR}/ffmpeg_static" ]; then
-    echo "==> Downloading official standalone static FFmpeg (Apple Silicon ARM64)..."
-    curl -fsSL "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-arm64.gz" -o "${CACHE_DIR}/ffmpeg.gz"
-    gzip -d -f "${CACHE_DIR}/ffmpeg.gz"
-    mv "${CACHE_DIR}/ffmpeg" "${CACHE_DIR}/ffmpeg_static"
-    chmod +x "${CACHE_DIR}/ffmpeg_static"
-fi
-cp "${CACHE_DIR}/ffmpeg_static" "${APP_BIN_DIR}/ffmpeg"
-chmod +x "${APP_BIN_DIR}/ffmpeg"
-echo "Bundled true static FFmpeg -> ${APP_BIN_DIR}/ffmpeg"
-
-if [ ! -f "${CACHE_DIR}/ffprobe_static" ]; then
-    echo "==> Downloading official standalone static FFprobe (Apple Silicon ARM64)..."
-    curl -fsSL "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-darwin-arm64.gz" -o "${CACHE_DIR}/ffprobe.gz"
-    gzip -d -f "${CACHE_DIR}/ffprobe.gz"
-    mv "${CACHE_DIR}/ffprobe" "${CACHE_DIR}/ffprobe_static"
-    chmod +x "${CACHE_DIR}/ffprobe_static"
-fi
-cp "${CACHE_DIR}/ffprobe_static" "${APP_BIN_DIR}/ffprobe"
-chmod +x "${APP_BIN_DIR}/ffprobe"
-echo "Bundled true static FFprobe -> ${APP_BIN_DIR}/ffprobe"
+bundle_tool() {
+    local name="$1" expected="$2" archive="${CACHE_DIR}/$1.zip"
+    if [ ! -f "${archive}" ]; then
+        echo "==> Downloading ${name} ${FFMPEG_VERSION} (Apple Silicon)..."
+        curl -fsSL "${FFMPEG_URL}/${name}.zip" -o "${archive}.part"
+        mv "${archive}.part" "${archive}"
+    fi
+    if ! echo "${expected}  ${archive}" | shasum -a 256 -c - >/dev/null; then
+        echo "Error: ${archive} is not the expected file. Delete it and try again."
+        exit 1
+    fi
+    unzip -qo "${archive}" "${name}" -d "${APP_BIN_DIR}"
+    chmod +x "${APP_BIN_DIR}/${name}"
+    if "${APP_BIN_DIR}/${name}" -L 2>/dev/null | grep -qi "not legally redistributable"; then
+        echo "Error: this build of ${name} must not be redistributed."
+        exit 1
+    fi
+    echo "Bundled ${name} ${FFMPEG_VERSION} -> ${APP_BIN_DIR}/${name}"
+}
+bundle_tool ffmpeg "${FFMPEG_SHA256}"
+bundle_tool ffprobe "${FFPROBE_SHA256}"
 
 # 3. Compile and bundle standalone AI Engine (focus-engine) if PyInstaller is available
 ENGINE_TARGET="${APP_BUNDLE}/Contents/Resources/engine"
@@ -94,6 +99,11 @@ if [ ! -f "${ENGINE_TARGET}/focus-engine" ]; then
 else
     echo "Standalone focus-engine already bundled -> ${ENGINE_TARGET}"
 fi
+
+# License texts of everything in the package
+LICENSE_PYTHON="python3"
+[ -x "${ROOT_DIR}/venv/bin/python3" ] && LICENSE_PYTHON="${ROOT_DIR}/venv/bin/python3"
+"${LICENSE_PYTHON}" "${ROOT_DIR}/scripts/collect_licenses.py" "${APP_BUNDLE}/Contents/Resources/licenses"
 
 # 4. Clean extended attributes and re-sign bundle
 echo "==> Sanitizing permissions and re-signing Focus.app bundle..."

@@ -70,6 +70,10 @@ public struct GeneratorView: View {
                 }
                 .padding(.horizontal, 4)
 
+                if let render = appState.unfinishedRender, !appState.isProcessing {
+                    UnfinishedRenderBanner(appState: appState, render: render)
+                }
+
                 // 1. Quick Presets Toolbar
                 QuickPresetsBar(appState: appState)
 
@@ -78,6 +82,8 @@ public struct GeneratorView: View {
 
                 // 3. Scene & Detection Tuning
                 TuningSectionView(appState: appState)
+
+                ClipSelectionView(appState: appState)
 
                 // 4. Progress & Primary Action Card
                 ProgressCardView(appState: appState)

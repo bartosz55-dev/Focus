@@ -31,6 +31,13 @@ public struct QuickPresetsBar: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
 
+            Button(appState.localized("preset_phone")) {
+                applyPhonePreset()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help(appState.localized("size_limit_help"))
+
             Divider()
                 .frame(height: 16)
 
@@ -152,6 +159,17 @@ public struct QuickPresetsBar: View {
         appState.settings.minScene = 1.5
         appState.settings.frameSkip = 15
         appState.showToast("Applied Preset: 🎬 YouTube (16:9)", icon: "play.rectangle")
+    }
+
+    /// Phone editors play every sound track at once and choke on huge files.
+    private func applyPhonePreset() {
+        appState.settings.maxSizeGB = 4
+        appState.settings.videoCodec = .h264
+        appState.settings.containerFormat = .mp4
+        appState.settings.quality = .matchSource
+        if appState.settings.audioTrackIndex < 0 { appState.settings.audioTrackIndex = 0 }
+        appState.updateOutputContainerExtension(.mp4)
+        appState.showToast("CapCut: MP4 up to 4 GB with one sound track", icon: "iphone")
     }
 
     private func applyDraftPreset() {
