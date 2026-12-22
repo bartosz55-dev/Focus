@@ -19,16 +19,15 @@ echo "=========================================="
 echo " Focus Standalone macOS DMG Builder       "
 echo "=========================================="
 
-# 1. First ensure Focus.app is built
-if [ ! -d "${APP_BUNDLE}" ]; then
-    echo "==> Building Focus.app..."
-    "${SCRIPT_DIR}/build_mac.sh"
-fi
+# 1. Always build Focus.app from the current sources; a leftover bundle would ship the previous version
+echo "==> Building Focus.app..."
+"${SCRIPT_DIR}/build_mac.sh"
+# The development venv is a link into this computer and means nothing on anyone else's
+rm -f "${APP_BUNDLE}/Contents/Resources/venv"
 
 # 2. Ensure embedded static FFmpeg & FFprobe are bundled (Zero-Dependency)
 rm -rf "${APP_BIN_DIR}"
 mkdir -p "${APP_BIN_DIR}"
-ARCH="$(uname -m)"
 
 # Cache directory for static binaries
 CACHE_DIR="${ROOT_DIR}/.bin_cache"
@@ -36,7 +35,7 @@ mkdir -p "${CACHE_DIR}"
 
 if [ ! -f "${CACHE_DIR}/ffmpeg_static" ]; then
     echo "==> Downloading official standalone static FFmpeg (Apple Silicon ARM64)..."
-    curl -sL "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-arm64.gz" -o "${CACHE_DIR}/ffmpeg.gz"
+    curl -fsSL "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-arm64.gz" -o "${CACHE_DIR}/ffmpeg.gz"
     gzip -d -f "${CACHE_DIR}/ffmpeg.gz"
     mv "${CACHE_DIR}/ffmpeg" "${CACHE_DIR}/ffmpeg_static"
     chmod +x "${CACHE_DIR}/ffmpeg_static"
@@ -47,7 +46,7 @@ echo "Bundled true static FFmpeg -> ${APP_BIN_DIR}/ffmpeg"
 
 if [ ! -f "${CACHE_DIR}/ffprobe_static" ]; then
     echo "==> Downloading official standalone static FFprobe (Apple Silicon ARM64)..."
-    curl -sL "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-darwin-arm64.gz" -o "${CACHE_DIR}/ffprobe.gz"
+    curl -fsSL "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-darwin-arm64.gz" -o "${CACHE_DIR}/ffprobe.gz"
     gzip -d -f "${CACHE_DIR}/ffprobe.gz"
     mv "${CACHE_DIR}/ffprobe" "${CACHE_DIR}/ffprobe_static"
     chmod +x "${CACHE_DIR}/ffprobe_static"

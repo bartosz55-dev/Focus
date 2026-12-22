@@ -34,22 +34,31 @@ private final class ThreadSafeLogBuffer: @unchecked Sendable {
     }
 }
 
-private final class ThreadSafeResumeFlag: @unchecked Sendable {
+private final class Locked<Value>: @unchecked Sendable {
     private let lock = NSLock()
-    private var didResume = false
+    private var value: Value
 
-    func resumeOnce(_ block: () -> Void) {
+    init(_ value: Value) {
+        self.value = value
+    }
+
+    @discardableResult
+    func with<Result>(_ body: (inout Value) -> Result) -> Result {
         lock.lock()
         defer { lock.unlock() }
-        guard !didResume else { return }
-        didResume = true
-        block()
+        return body(&value)
     }
 }
 
 public actor ProcessBridge {
     public static let shared = ProcessBridge()
-    private var currentProcess: Process?
+    private struct Job {
+        var ticket = 0
+        var process: Process?
+    }
+
+    /// The job that owns the engine. Outside the actor, so quitting the app can stop the engine without waiting for it.
+    private static let currentJob = Locked(Job())
 
     private init() {}
 
@@ -89,17 +98,25 @@ public actor ProcessBridge {
         return "scenepack_generator.py"
     }
 
-    private static var cachedResolvedPython: String?
+    private static let cachedResolvedPython = Locked<String?>(nil)
+
+    /// Forgets the interpreter found earlier, so the next check really looks again.
+    public static func resetResolvedPython() {
+        cachedResolvedPython.with { $0 = nil }
+    }
 
     private static func testPythonHasCv2(_ executable: String) -> Bool {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = ["-c", "import cv2"]
-        p.standardOutput = Pipe()
-        p.standardError = Pipe()
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        // Not waitUntilExit(): on the main thread it spins the run loop and re-enters SwiftUI
+        let done = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in done.signal() }
         do {
             try p.run()
-            p.waitUntilExit()
+            done.wait()
             return p.terminationStatus == 0
         } catch {
             return false
@@ -107,7 +124,7 @@ public actor ProcessBridge {
     }
 
     public static func resolvePythonExecutable(forScript scriptPath: String = "") -> String {
-        if let cached = cachedResolvedPython {
+        if let cached = cachedResolvedPython.with({ $0 }) {
             return cached
         }
 
@@ -130,12 +147,7 @@ public actor ProcessBridge {
             candidates.append((appSupport as NSString).appendingPathComponent("runtime/bin/python"))
         }
 
-        // 3. Known development project locations
-        candidates.append("/Volumes/DyskNvmeE6XPG/Antigravity/Kwiatson cliping software copy 2/venv/bin/python3")
-        candidates.append("/Volumes/DyskNvmeE6XPG/Antigravity/Kwiatson cliping software copy 2/venv/bin/python")
-        candidates.append("/Volumes/DyskNvmeE6XPG/Antigravity/Kwiatson cliping software/venv/bin/python3")
-
-        // 4. Check venv adjacent to resolved script
+        // 3. Check venv adjacent to resolved script
         if !scriptPath.isEmpty && scriptPath != "scenepack_generator.py" {
             let scriptDir = (scriptPath as NSString).deletingLastPathComponent
             if !scriptDir.isEmpty && scriptDir != "/" {
@@ -144,19 +156,19 @@ public actor ProcessBridge {
             }
         }
 
-        // 5. Relative to Focus.app bundle location
+        // 4. Relative to Focus.app bundle location
         let bundleURL = Bundle.main.bundleURL
         let projectDir = bundleURL.deletingLastPathComponent().deletingLastPathComponent().path
         candidates.append((projectDir as NSString).appendingPathComponent("venv/bin/python3"))
         candidates.append((projectDir as NSString).appendingPathComponent("venv/bin/python"))
 
-        // 6. Standard user environment paths
+        // 5. Standard user environment paths
         let home = ("~" as NSString).expandingTildeInPath
         candidates.append((home as NSString).appendingPathComponent("Focus/venv/bin/python3"))
         candidates.append((home as NSString).appendingPathComponent(".focus/venv/bin/python3"))
         candidates.append((home as NSString).appendingPathComponent("venv/bin/python3"))
 
-        // 7. Current working directory venv (if not root "/")
+        // 6. Current working directory venv (if not root "/")
         let currentDir = FileManager.default.currentDirectoryPath
         if currentDir != "/" && !currentDir.isEmpty {
             candidates.append((currentDir as NSString).appendingPathComponent("venv/bin/python3"))
@@ -164,7 +176,7 @@ public actor ProcessBridge {
             candidates.append((currentDir as NSString).appendingPathComponent("../venv/bin/python3"))
         }
 
-        // 8. System Python
+        // 7. System Python
         candidates.append("/opt/homebrew/bin/python3")
         candidates.append("/usr/local/bin/python3")
         candidates.append("/usr/bin/python3")
@@ -182,13 +194,13 @@ public actor ProcessBridge {
         // Validate that candidate has cv2 installed
         for p in executableCandidates {
             if testPythonHasCv2(p) {
-                cachedResolvedPython = p
+                cachedResolvedPython.with { $0 = p }
                 return p
             }
         }
 
         let fallback = executableCandidates.first ?? "python3"
-        cachedResolvedPython = fallback
+        cachedResolvedPython.with { $0 = fallback }
         return fallback
     }
 
@@ -337,15 +349,28 @@ public actor ProcessBridge {
         )
     }
 
-    public func cancel() {
-        if let proc = currentProcess, proc.isRunning {
-            proc.terminate()
-        }
-        currentProcess = nil
+    public static var isRunning: Bool {
+        currentJob.with { $0.process?.isRunning ?? false }
     }
 
-    private func clearProcess() {
-        currentProcess = nil
+    /// Stops the previous job and returns the ticket `run` needs for the new one. Finding Python can take long
+    /// (macOS may be asking about access to a disk), so a job can be cancelled before its engine exists;
+    /// a ticket that is no longer the latest never starts one.
+    public static func reserve() -> Int {
+        terminateCurrentProcess()
+        return currentJob.with { $0.ticket }
+    }
+
+    /// Asks the engine to stop. It ends its FFmpeg children and removes its temporary files on its own.
+    public static func terminateCurrentProcess() {
+        let process = currentJob.with { job -> Process? in
+            job.ticket += 1
+            defer { job.process = nil }
+            return job.process
+        }
+        if let process, process.isRunning {
+            process.terminate()
+        }
     }
 
     public static func makeProcessEnvironment() -> [String: String] {
@@ -384,7 +409,7 @@ public actor ProcessBridge {
             proc.executableURL = URL(fileURLWithPath: ffprobe)
             proc.arguments = [
                 "-v", "error",
-                "-show_entries", "stream=index,codec_name:stream_tags=language,title",
+                "-show_entries", "stream=codec_name:stream_tags=language,title",
                 "-select_streams", "a",
                 "-of", "json",
                 videoPath
@@ -400,8 +425,8 @@ public actor ProcessBridge {
                 if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                    let streams = json["streams"] as? [[String: Any]] {
                     var items: [AudioTrackItem] = []
-                    for s in streams {
-                        guard let idx = s["index"] as? Int else { continue }
+                    // The engine counts audio tracks from 0. "index" counts every stream in the file, video included.
+                    for (idx, s) in streams.enumerated() {
                         let tags = s["tags"] as? [String: Any]
                         let lang = tags?["language"] as? String
                         let title = tags?["title"] as? String
@@ -477,10 +502,9 @@ public actor ProcessBridge {
 
     public func run(
         arguments: [String],
+        ticket: Int,
         onEvent: @escaping @Sendable (BridgeEvent) -> Void
     ) async throws {
-        cancel()
-
         let proc = Process()
         if let engine = Self.resolveEngineExecutable() {
             proc.executableURL = URL(fileURLWithPath: engine)
@@ -501,21 +525,28 @@ public actor ProcessBridge {
 
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
+        proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = stdoutPipe
         proc.standardError = stderrPipe
 
-        currentProcess = proc
         onEvent(.log("[SYSTEM] Dispatching engine: \(proc.executableURL?.lastPathComponent ?? "python3") (PID queued)"))
 
         let stdoutHandle = stdoutPipe.fileHandleForReading
         let stderrHandle = stderrPipe.fileHandleForReading
 
         let errBufferStore = ThreadSafeLogBuffer()
-        let resumeController = ThreadSafeResumeFlag()
+        let reportedError = Locked<String?>(nil)
+        let readers = DispatchGroup()
+        let emit: @Sendable (BridgeEvent) -> Void = { event in
+            if case .error(let message) = event {
+                reportedError.with { $0 = message }
+            }
+            onEvent(event)
+        }
 
         return try await withCheckedThrowingContinuation { continuation in
             // 1. Concurrent stdout line reader (JSON protocol + stdout logs)
-            DispatchQueue.global(qos: .userInitiated).async {
+            DispatchQueue.global(qos: .userInitiated).async(group: readers) {
                 var buffer = Data()
                 while true {
                     let chunk = stdoutHandle.availableData
@@ -528,14 +559,14 @@ public actor ProcessBridge {
 
                         if let line = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
                            !line.isEmpty {
-                            Self.parseLine(line, onEvent: onEvent)
+                            Self.parseLine(line, onEvent: emit)
                         }
                     }
                 }
             }
 
             // 2. Concurrent stderr line reader (Python INFO, WARNING, ERROR logs)
-            DispatchQueue.global(qos: .userInitiated).async {
+            DispatchQueue.global(qos: .userInitiated).async(group: readers) {
                 var errBuffer = Data()
                 while true {
                     let chunk = stderrHandle.availableData
@@ -555,31 +586,40 @@ public actor ProcessBridge {
                 }
             }
 
-            proc.terminationHandler = { [weak self] process in
-                Task { [weak self] in
-                    await self?.clearProcess()
+            proc.terminationHandler = { process in
+                Self.currentJob.with { job in
+                    // A new job may already have replaced this one
+                    if job.process === process { job.process = nil }
                 }
-
-                if process.terminationStatus == 0 || process.terminationReason == .uncaughtSignal {
-                    resumeController.resumeOnce {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    // Let the readers deliver the last events first, the result among them
+                    _ = readers.wait(timeout: .now() + 5)
+                    if process.terminationStatus == 0 || process.terminationReason == .uncaughtSignal {
                         continuation.resume()
+                        return
                     }
-                } else {
-                    let collectedErr = errBufferStore.suffixJoined(15)
-                    let finalErr = collectedErr.isEmpty ? "Process exited with status \(process.terminationStatus)" : collectedErr
-                    resumeController.resumeOnce {
-                        continuation.resume(throwing: NSError(domain: "FocusBridge", code: Int(process.terminationStatus), userInfo: [NSLocalizedDescriptionKey: finalErr]))
-                    }
+                    let details = errBufferStore.suffixJoined(15)
+                    let message = reportedError.with { $0 }
+                        ?? (details.isEmpty ? "Process exited with status \(process.terminationStatus)" : details)
+                    continuation.resume(throwing: NSError(domain: "FocusBridge", code: Int(process.terminationStatus), userInfo: [NSLocalizedDescriptionKey: message]))
                 }
             }
 
             do {
+                guard Self.currentJob.with({ $0.ticket == ticket }) else { throw CancellationError() }
                 try proc.run()
-            } catch {
-                currentProcess = nil
-                resumeController.resumeOnce {
-                    continuation.resume(throwing: error)
+                let stillWanted = Self.currentJob.with { job -> Bool in
+                    guard job.ticket == ticket else { return false }
+                    job.process = proc
+                    return true
                 }
+                if !stillWanted { proc.terminate() }
+            } catch {
+                proc.terminationHandler = nil
+                // Nobody will ever write to these pipes; closing them ends the two readers
+                try? stdoutPipe.fileHandleForWriting.close()
+                try? stderrPipe.fileHandleForWriting.close()
+                continuation.resume(throwing: error)
             }
         }
     }

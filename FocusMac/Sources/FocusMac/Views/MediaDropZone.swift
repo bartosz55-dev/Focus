@@ -317,22 +317,7 @@ public struct MediaDropZone: View {
         panel.allowsMultipleSelection = true
         panel.allowedContentTypes = [.image]
         if panel.runModal() == .OK {
-            let valid = panel.urls.filter { ["png", "jpg", "jpeg", "webp"].contains($0.pathExtension.lowercased()) }
-            guard !valid.isEmpty else { return }
-            if append {
-                for u in valid where !appState.referenceImageURLs.contains(u) {
-                    appState.referenceImageURLs.append(u)
-                }
-            } else {
-                appState.referenceImageURLs = valid
-                appState.referenceImageURL = valid.first
-            }
-            appState.selectedCharacterProfile = nil
-            if appState.referenceImageURLs.count > 1 {
-                appState.showToast("\(appState.referenceImageURLs.count) reference faces selected", icon: "person.crop.circle.badge.checkmark")
-            } else if let first = appState.referenceImageURLs.first {
-                appState.showToast("Reference face selected: \(first.lastPathComponent)", icon: "person.crop.circle.badge.checkmark")
-            }
+            appState.addReferenceImages(panel.urls, replacing: !append)
         }
     }
 
@@ -346,55 +331,41 @@ public struct MediaDropZone: View {
         panel.allowedContentTypes = types
         panel.canCreateDirectories = true
 
-        let ext = appState.settings.containerFormat.fileExtension
-        if let current = appState.outputURL {
-            panel.directoryURL = current.deletingLastPathComponent()
-            panel.nameFieldStringValue = current.lastPathComponent
-        } else if let first = appState.selectedVideoURLs.first {
-            panel.directoryURL = first.deletingLastPathComponent()
-            if appState.selectedVideoURLs.count > 1 {
-                let parent = first.deletingLastPathComponent().lastPathComponent
-                let name = (parent.isEmpty || parent == "/") ? "Master_Scenepack.\(ext)" : "\(parent) - Master Scenepack.\(ext)"
-                panel.nameFieldStringValue = name
-            } else {
-                panel.nameFieldStringValue = "\(first.deletingPathExtension().lastPathComponent)_scenepack.\(ext)"
-            }
-        } else {
-            panel.directoryURL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
-            panel.nameFieldStringValue = "scenepack.\(ext)"
-        }
+        let suggestion = appState.outputURL ?? appState.suggestedOutputURL()
+        panel.directoryURL = suggestion.deletingLastPathComponent()
+        panel.nameFieldStringValue = suggestion.lastPathComponent
         if panel.runModal() == .OK, let targetURL = panel.url {
-            appState.outputURL = targetURL
-            let pickedExt = targetURL.pathExtension.lowercased()
-            if !pickedExt.isEmpty {
-                appState.settings.containerFormat = ContainerFormatOption.parse(pickedExt)
-            }
+            appState.chooseOutput(targetURL)
             appState.showToast("Save location set: \(targetURL.lastPathComponent)", icon: "folder.badge.gearshape")
         }
     }
 
     private func handleDrop(providers: [NSItemProvider], isVideo: Bool) -> Bool {
-        for provider in providers {
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                guard let data = item as? Data,
-                      let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
-                DispatchQueue.main.async {
-                    if isVideo {
-                        self.appState.addVideoURLs([url])
-                    } else {
-                        let ext = url.pathExtension.lowercased()
-                        if ["png", "jpg", "jpeg", "webp"].contains(ext) {
-                            if !self.appState.referenceImageURLs.contains(url) {
-                                self.appState.referenceImageURLs.append(url)
-                            }
-                            self.appState.referenceImageURL = self.appState.referenceImageURLs.first
-                            self.appState.selectedCharacterProfile = nil
-                            self.appState.showToast("Reference face added: \(url.lastPathComponent)", icon: "person.crop.circle.badge.checkmark")
-                        }
-                    }
-                }
+        Task { @MainActor in
+            // Collect the whole drop first: handled one by one, every file replaced the one before it
+            var urls: [URL] = []
+            for provider in providers {
+                if let url = await droppedURL(from: provider) { urls.append(url) }
+            }
+            guard !urls.isEmpty else { return }
+            if isVideo {
+                appState.addVideoURLs(urls)
+            } else {
+                appState.addReferenceImages(urls, replacing: false)
             }
         }
         return true
+    }
+
+    private func droppedURL(from provider: NSItemProvider) async -> URL? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let data = item as? Data {
+                    continuation.resume(returning: URL(dataRepresentation: data, relativeTo: nil))
+                } else {
+                    continuation.resume(returning: item as? URL)
+                }
+            }
+        }
     }
 }

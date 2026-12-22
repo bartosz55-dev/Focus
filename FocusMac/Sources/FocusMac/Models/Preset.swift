@@ -30,7 +30,8 @@ public enum PresetManager {
         return [:]
     }
 
-    public static func savePreset(name: String, settings: ScanSettings) {
+    @discardableResult
+    public static func savePreset(name: String, settings: ScanSettings) -> Bool {
         var presets = loadPresets()
         let dict: [String: Any] = [
             "pad_before": settings.padBefore,
@@ -45,20 +46,27 @@ public enum PresetManager {
             "vad_enabled": settings.vadEnabled,
             "vad_buffer": settings.vadBuffer,
             "vad_speaker": settings.vadSpeakerEnabled,
-            "vad_threshold": Int(settings.vadSpeakerThreshold * 100),
+            "vad_threshold": Int((settings.vadSpeakerThreshold * 100).rounded()),
             "skip_intro": settings.skipIntro,
             "skip_outro": settings.skipOutro,
             "intro_mode": settings.introMode,
             "intro_dur": settings.introDuration,
             "auto_render": settings.autoRender,
-            "export_clips_folder": settings.exportClipsFolder
+            "export_clips_folder": settings.exportClipsFolder,
+            "auto_crop": settings.autoCrop,
+            "export_xml": settings.exportXml,
+            "snap_cuts": settings.snapCuts,
+            "audio_normalize": settings.audioNormalize,
+            "deinterlace": settings.deinterlace
         ]
         presets[name] = dict
         do {
             let data = try JSONSerialization.data(withJSONObject: presets, options: [.prettyPrinted, .sortedKeys])
             try data.write(to: presetsFileURL, options: .atomic)
+            return true
         } catch {
             print("Failed to save preset: \(error)")
+            return false
         }
     }
 

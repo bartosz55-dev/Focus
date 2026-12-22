@@ -1,3 +1,4 @@
+import _sandbox  # noqa: F401  (keeps tests out of the real home folder)
 import unittest
 import os
 import sys

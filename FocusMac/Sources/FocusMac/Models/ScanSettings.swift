@@ -27,6 +27,13 @@ public enum AspectRatioOption: String, CaseIterable, Identifiable, Codable, Send
     case verticalBlurred = "9:16 Blurred Background"
 
     public var id: String { rawValue }
+
+    /// Understands names saved by any language version of either app.
+    public static func parse(_ str: String) -> AspectRatioOption {
+        let lower = str.lowercased()
+        guard lower.contains("9:16") else { return .original }
+        return ["blur", "rozm", "background"].contains(where: lower.contains) ? .verticalBlurred : .verticalAutoTrack
+    }
 }
 
 public enum ExportQualityOption: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -46,7 +53,9 @@ public enum ExportQualityOption: String, CaseIterable, Identifiable, Codable, Se
 
     public static func parse(_ str: String) -> ExportQualityOption {
         let lower = str.lowercased()
-        if lower.contains("max") || lower.contains("master") || lower.contains("14") {
+        if lower.contains("auto") || lower.contains("source") {
+            return .matchSource
+        } else if lower.contains("max") || lower.contains("master") || lower.contains("14") {
             return .maximum
         } else if lower.contains("high") || lower.contains("16") || lower.contains("17") || lower.contains("crystal") {
             return .high
@@ -156,8 +165,59 @@ public struct ScanSettings: Codable, Sendable {
     public var snapCuts: Bool = true
     public var audioNormalize: Bool = false
     public var deinterlace: Bool = false
+    public var autoCrop: Bool = true
     public var preventSleep: Bool = true
     public var tolerance: Double = 0.6
 
     public init() {}
+
+    /// Missing or unreadable fields keep their defaults, so settings survive updates that add new ones.
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        func read<T: Decodable>(_ key: CodingKeys, _ target: inout T) {
+            if let value = try? container.decodeIfPresent(T.self, forKey: key) { target = value }
+        }
+        read(.padBefore, &padBefore)
+        read(.padAfter, &padAfter)
+        read(.maxGap, &maxGap)
+        read(.minScene, &minScene)
+        read(.frameSkip, &frameSkip)
+        read(.vadEnabled, &vadEnabled)
+        read(.vadBuffer, &vadBuffer)
+        read(.vadSpeakerEnabled, &vadSpeakerEnabled)
+        read(.vadSpeakerThreshold, &vadSpeakerThreshold)
+        read(.skipIntro, &skipIntro)
+        read(.skipOutro, &skipOutro)
+        read(.introMode, &introMode)
+        read(.introDuration, &introDuration)
+        read(.aspect, &aspect)
+        read(.quality, &quality)
+        read(.videoCodec, &videoCodec)
+        read(.containerFormat, &containerFormat)
+        read(.autoRender, &autoRender)
+        read(.exportClipsFolder, &exportClipsFolder)
+        read(.exportXml, &exportXml)
+        read(.snapCuts, &snapCuts)
+        read(.audioNormalize, &audioNormalize)
+        read(.deinterlace, &deinterlace)
+        read(.autoCrop, &autoCrop)
+        read(.preventSleep, &preventSleep)
+        read(.tolerance, &tolerance)
+        // The audio track belongs to one particular file and is not carried over
+    }
+
+    private static let storageKey = "scanSettings"
+
+    public static func load() -> ScanSettings {
+        guard let data = UserDefaults.standard.data(forKey: storageKey),
+              let saved = try? JSONDecoder().decode(ScanSettings.self, from: data) else { return ScanSettings() }
+        return saved
+    }
+
+    public func save() {
+        if let data = try? JSONEncoder().encode(self) {
+            UserDefaults.standard.set(data, forKey: Self.storageKey)
+        }
+    }
 }

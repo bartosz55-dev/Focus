@@ -73,7 +73,7 @@ public struct AboutAppView: View {
 
             // Technology Feature Pills
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                TechPill(icon: "bolt.fill", title: "Apple VideoToolbox", desc: "Hardware Accelerated NVENC/VT")
+                TechPill(icon: "bolt.fill", title: "Apple VideoToolbox", desc: "Hardware accelerated encoding")
                 TechPill(icon: "eye.circle.fill", title: "Dual Face AI", desc: "OpenCV Anime & Neural Real Faces")
                 TechPill(icon: "waveform.badge.mic", title: "VAD Dialogue Sync", desc: "Lip-sync & MFCC voice matching")
                 TechPill(icon: "power", title: "Zero-Sleep IOKit", desc: "Uninterrupted overnight processing")
@@ -95,13 +95,13 @@ public struct AboutAppView: View {
 
                 HStack(spacing: 12) {
                     Button(action: {
-                        if let url = URL(string: "https://github.com/Bartosz5500/Focus") {
+                        if let url = URL(string: AppState.repositoryURL) {
                             NSWorkspace.shared.open(url)
                         }
                     }) {
                         HStack(spacing: 4) {
                             Image(systemName: "link")
-                            Text("GitHub: Bartosz5500")
+                            Text("GitHub: bartosz55-dev/Focus")
                         }
                         .font(.system(size: 11, weight: .medium))
                     }

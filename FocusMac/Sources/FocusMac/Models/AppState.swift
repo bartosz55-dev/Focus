@@ -108,9 +108,10 @@ public enum SettingsSubTab: String, CaseIterable, Identifiable, Sendable {
 
 @MainActor
 public final class AppState: ObservableObject {
-    public static let appVersion: String = "v2.4.3"
-    public static let appVersionShort: String = "2.4.3"
-    public static let appBuild: String = "243"
+    public static let appVersion: String = "v2.4.4"
+    public static let appVersionShort: String = "2.4.4"
+    public static let appBuild: String = "244"
+    public static let repositoryURL: String = "https://github.com/bartosz55-dev/Focus"
 
     // Media selections
     @Published public var selectedVideoURLs: [URL] = []
@@ -128,11 +129,18 @@ public final class AppState: ObservableObject {
         }
     }
     @Published public var selectedCharacterProfile: CharacterProfile?
-    @Published public var outputURL: URL?
+    @Published public private(set) var outputURL: URL?
+    /// Suggested names follow the selected video; a name chosen by the user stays until it has been rendered.
+    private var outputIsSuggested = true
+    private var finishedOutputs: Set<URL> = []
 
     // Workflow & Tuning
-    @Published public var mode: DetectionMode = .realFaces
-    @Published public var settings: ScanSettings = ScanSettings()
+    @Published public var mode: DetectionMode = DetectionMode(rawValue: UserDefaults.standard.string(forKey: "detectionMode") ?? "") ?? .realFaces {
+        didSet { UserDefaults.standard.set(mode.rawValue, forKey: "detectionMode") }
+    }
+    @Published public var settings: ScanSettings = ScanSettings.load() {
+        didSet { settings.save() }
+    }
     @Published public var customPresets: [String] = []
     @Published public var currentTab: SidebarTab = .generator
 
@@ -172,6 +180,9 @@ public final class AppState: ObservableObject {
             finalLine = "\(ts) \(trimmed)"
         }
         logLines.append(finalLine)
+        if logLines.count > 5000 {
+            logLines.removeFirst(logLines.count - 5000)
+        }
     }
 
     @Published public var toastMessage: String?
@@ -235,11 +246,23 @@ public final class AppState: ObservableObject {
         LocalizationManager.shared.string(for: key, language: currentLanguage)
     }
 
-    @Published public var engineDiagnostics: ProcessBridge.EngineDiagnostics = ProcessBridge.checkEngineDiagnostics()
+    @Published public var engineDiagnostics = ProcessBridge.EngineDiagnostics(
+        pythonPath: "…", ffmpegPath: nil, ffprobePath: nil, isReady: false, statusDescription: "Checking engine..."
+    )
     @Published public var systemHardware: SystemHardwareInfo = SystemHardwareInfo.current()
 
-    public func refreshEngineDiagnostics() {
-        self.engineDiagnostics = ProcessBridge.checkEngineDiagnostics()
+    /// Starts Python to see whether it works, which takes seconds on a cold external drive. Never on the main thread.
+    public func refreshEngineDiagnostics(announce: Bool = false) {
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                if announce { ProcessBridge.resetResolvedPython() }
+                return ProcessBridge.checkEngineDiagnostics()
+            }.value
+            self.engineDiagnostics = result
+            if announce {
+                showToast(result.statusDescription, icon: result.isReady ? "checkmark.circle" : "exclamationmark.triangle")
+            }
+        }
     }
 
     public func refreshSystemHardware() {
@@ -266,7 +289,7 @@ public final class AppState: ObservableObject {
             }
         }
         if self.logLines.isEmpty {
-            self.appendLog("[INFO] Focus Studio v2.4.2 Diagnostic Engine ready. Awaiting scan or render events.")
+            self.appendLog("[INFO] Focus Studio \(Self.appVersion) Diagnostic Engine ready. Awaiting scan or render events.")
         }
     }
 
@@ -299,7 +322,7 @@ public final class AppState: ObservableObject {
         func numDouble(_ val: Any?) -> Double? {
             if let d = val as? Double { return d }
             if let n = val as? NSNumber { return n.doubleValue }
-            if let s = val as? String, let d = Double(s) { return d }
+            if let s = val as? String, let d = Double(s.replacingOccurrences(of: ",", with: ".")) { return d }
             return nil
         }
 
@@ -333,9 +356,14 @@ public final class AppState: ObservableObject {
         if let id = numDouble(data["intro_dur"]) { settings.introDuration = id }
         if let ar = boolVal(data["auto_render"]) { settings.autoRender = ar }
         if let exp = boolVal(data["export_clips_folder"]) { settings.exportClipsFolder = exp }
-        if let aspStr = data["aspect"] as? String, let asp = AspectRatioOption(rawValue: aspStr) {
-            settings.aspect = asp
+        if let aspStr = data["aspect"] as? String {
+            settings.aspect = AspectRatioOption.parse(aspStr)
         }
+        if let crop = boolVal(data["auto_crop"]) { settings.autoCrop = crop }
+        if let xml = boolVal(data["export_xml"]) { settings.exportXml = xml }
+        if let snap = boolVal(data["snap_cuts"]) { settings.snapCuts = snap }
+        if let norm = boolVal(data["audio_normalize"]) { settings.audioNormalize = norm }
+        if let deint = boolVal(data["deinterlace"]) { settings.deinterlace = deint }
         if let qStr = data["quality"] as? String {
             settings.quality = ExportQualityOption.parse(qStr)
         }
@@ -344,8 +372,8 @@ public final class AppState: ObservableObject {
         }
         if let cfStr = data["container_format"] as? String {
             settings.containerFormat = ContainerFormatOption.parse(cfStr)
-            updateOutputContainerExtension(settings.containerFormat)
         }
+        matchContainerToCodec()
         showToast("Applied preset: \(name)", icon: "sparkles")
     }
 
@@ -384,15 +412,10 @@ public final class AppState: ObservableObject {
 
         if !foundVideos.isEmpty {
             self.selectedVideoURLs = foundVideos
-            if self.outputURL == nil, let first = foundVideos.first {
-                let ext = settings.containerFormat.fileExtension
-                if foundVideos.count > 1 {
-                    let parent = first.deletingLastPathComponent().lastPathComponent
-                    let name = (parent.isEmpty || parent == "/") ? "Master_Scenepack.\(ext)" : "\(parent) - Master Scenepack.\(ext)"
-                    self.outputURL = first.deletingLastPathComponent().appendingPathComponent(name)
-                } else {
-                    self.outputURL = first.deletingLastPathComponent().appendingPathComponent("\(first.deletingPathExtension().lastPathComponent)_scenepack.\(ext)")
-                }
+            // Keeping the previous video's name would overwrite its finished scenepack
+            if outputURL == nil || outputIsSuggested || finishedOutputs.contains(outputURL!) {
+                outputURL = suggestedOutputURL()
+                outputIsSuggested = true
             }
             showToast("Selected \(foundVideos.count) video(s)", icon: "film.stack")
             if let first = foundVideos.first {
@@ -401,10 +424,63 @@ public final class AppState: ObservableObject {
         }
     }
 
+    public func suggestedOutputURL() -> URL {
+        let ext = settings.containerFormat.fileExtension
+        guard let first = selectedVideoURLs.first else {
+            let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSHomeDirectory())
+            return desktop.appendingPathComponent("scenepack.\(ext)")
+        }
+        let folder = first.deletingLastPathComponent()
+        guard selectedVideoURLs.count > 1 else {
+            return folder.appendingPathComponent("\(first.deletingPathExtension().lastPathComponent)_scenepack.\(ext)")
+        }
+        let parent = folder.lastPathComponent
+        return folder.appendingPathComponent((parent.isEmpty || parent == "/") ? "Master_Scenepack.\(ext)" : "\(parent) - Master Scenepack.\(ext)")
+    }
+
+    public func chooseOutput(_ url: URL) {
+        outputURL = url
+        outputIsSuggested = false
+        finishedOutputs.remove(url)
+        if !url.pathExtension.isEmpty {
+            settings.containerFormat = ContainerFormatOption.parse(url.pathExtension)
+            matchContainerToCodec()
+        }
+    }
+
+    /// ProRes does not fit into MP4 and AV1 does not fit into MOV; the engine would switch the file type on its own.
+    public func matchContainerToCodec() {
+        if settings.videoCodec == .prores && settings.containerFormat == .mp4 {
+            settings.containerFormat = .mov
+            showToast("ProRes: container switched to QuickTime MOV", icon: "video.badge.checkmark")
+        } else if settings.videoCodec == .av1 && settings.containerFormat == .mov {
+            settings.containerFormat = .mp4
+            showToast("AV1: container switched to MP4", icon: "video.badge.checkmark")
+        }
+        updateOutputContainerExtension(settings.containerFormat)
+    }
+
+    public func addReferenceImages(_ urls: [URL], replacing: Bool) {
+        let usable = urls.compactMap(ReferenceImageImporter.usableURL(for:))
+        guard !usable.isEmpty else {
+            showToast("This file is not a readable image.", icon: "exclamationmark.triangle")
+            return
+        }
+        var images = replacing ? [] : referenceImageURLs
+        for url in usable where !images.contains(url) {
+            images.append(url)
+        }
+        referenceImageURLs = images
+        selectedCharacterProfile = nil
+        showToast(images.count > 1 ? "\(images.count) reference faces selected" : "Reference face selected: \(images[0].lastPathComponent)",
+                  icon: "person.crop.circle.badge.checkmark")
+    }
+
     public func probeAudioTracks(for url: URL) {
         Task { @MainActor in
             let tracks = await ProcessBridge.shared.queryAudioTracks(for: url.path)
-            if !tracks.isEmpty {
+            // Another video may have been picked while this one was being read
+            if !tracks.isEmpty && selectedVideoURLs.first == url {
                 self.audioTracks = tracks + [AudioTrackItem(index: -1, label: "Keep All Audio Tracks (Multi-Audio)")]
                 if !self.audioTracks.contains(where: { $0.index == self.settings.audioTrackIndex }) {
                     self.settings.audioTrackIndex = 0
@@ -444,6 +520,16 @@ public final class AppState: ObservableObject {
             let sources = Set(clips.map { $0.source }.filter { !$0.isEmpty })
             if self.selectedVideoURLs.isEmpty && !sources.isEmpty {
                 self.selectedVideoURLs = sources.map { URL(fileURLWithPath: $0) }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+                if outputURL == nil || outputIsSuggested {
+                    outputURL = suggestedOutputURL()
+                }
+                if let first = selectedVideoURLs.first {
+                    probeAudioTracks(for: first)
+                }
+            }
+            let missing = sources.filter { !FileManager.default.fileExists(atPath: $0) }
+            if !missing.isEmpty {
+                showToast("\(missing.count) source video(s) not found. Is the drive connected?", icon: "externaldrive.badge.exclamationmark")
             }
         } catch {
             showToast("Failed to load scan: \(error.localizedDescription)", icon: "xmark.octagon")
@@ -457,6 +543,7 @@ public final class AppState: ObservableObject {
     }
 
     public func startScan() {
+        guard !isProcessing else { return }
         guard let video = selectedVideoURLs.first else {
             showToast("Please select an Input Video first.", icon: "exclamationmark.triangle")
             return
@@ -466,17 +553,8 @@ public final class AppState: ObservableObject {
             return
         }
 
-        isProcessing = true
-        progressValue = 0.0
-        episodeProgressBadge = nil
-        episodeProgressBar = 0.0
-        currentEpisodeEta = nil
-        seasonBatchEta = nil
-        processingStatus = "Initializing scan..."
+        let runID = beginJob(status: "Initializing scan...", reason: "Focus scanning video")
         detectedClips.removeAll()
-        if settings.preventSleep {
-            SleepManager.shared.preventSleep(reason: "Focus scanning video")
-        }
 
         let videoArg = selectedVideoURLs.count > 1 ? selectedVideoURLs.map { $0.path }.joined(separator: ";") : video.path
         let hw = SystemHardwareInfo.current()
@@ -526,44 +604,23 @@ public final class AppState: ObservableObject {
             args.append("--prevent-sleep")
         }
 
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                try await ProcessBridge.shared.run(arguments: args) { [weak self] event in
-                    guard let self else { return }
-                    Task { @MainActor in
-                        self.handleBridgeEvent(event)
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    self.isProcessing = false
-                    self.processingStatus = "Error: \(error.localizedDescription)"
-                    self.appendLog("[ERROR] Scan execution failed: \(error.localizedDescription)")
-                    SleepManager.shared.allowSleep()
-                    self.showToast("Scan error: \(error.localizedDescription)", icon: "xmark.octagon")
-                }
-            }
-        }
+        launch(args, runID: runID)
     }
 
     public func startRender() {
-        guard let video = selectedVideoURLs.first else { return }
+        guard !isProcessing else { return }
+        guard let video = selectedVideoURLs.first else {
+            showToast("Please select an Input Video first.", icon: "exclamationmark.triangle")
+            return
+        }
         let selected = detectedClips.filter { $0.isSelected }
         guard !selected.isEmpty else {
             showToast("No clips selected to render.", icon: "exclamationmark.triangle")
             return
         }
 
-        isProcessing = true
-        progressValue = 0.0
-        processingStatus = "Rendering clips with hardware acceleration..."
-        if settings.preventSleep {
-            SleepManager.shared.preventSleep(reason: "Focus rendering scenepack")
-        }
-
-        let ext = settings.containerFormat.fileExtension
-        let out = outputURL ?? video.deletingPathExtension().appendingPathExtension("scenepack.\(ext)")
+        let runID = beginJob(status: "Rendering clips with hardware acceleration...", reason: "Focus rendering scenepack")
+        let out = outputURL ?? suggestedOutputURL()
         let videoArg = selectedVideoURLs.count > 1 ? selectedVideoURLs.map { $0.path }.joined(separator: ";") : video.path
         let hw = SystemHardwareInfo.current()
         appendLog("[SYSTEM] Target: \(out.lastPathComponent) | Volume: \(hw.diskSummary)")
@@ -588,6 +645,9 @@ public final class AppState: ObservableObject {
             args.append("--export-xml")
         } else {
             args.append("--no-export-xml")
+        }
+        if !settings.autoCrop {
+            args.append("--no-crop-black-bars")
         }
         if settings.audioNormalize {
             args.append("--normalize-audio")
@@ -616,44 +676,90 @@ public final class AppState: ObservableObject {
                 "avg_x": clip.avgX
             ]
         }
-        if let jsonData = try? JSONSerialization.data(withJSONObject: clipsDicts) {
-            try? jsonData.write(to: tempJsonURL)
+        do {
+            try JSONSerialization.data(withJSONObject: clipsDicts).write(to: tempJsonURL)
             args += ["--intervals-json-file", tempJsonURL.path]
+        } catch {
+            // Without the list the engine would scan everything again and ignore the selection
+            finishJob(status: "Render error: \(error.localizedDescription)")
+            showToast("Render failed: \(error.localizedDescription)", icon: "xmark.octagon")
+            return
         }
 
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                try await ProcessBridge.shared.run(arguments: args) { [weak self] event in
-                    guard let self else { return }
-                    Task { @MainActor in
-                        self.handleBridgeEvent(event)
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    self.isProcessing = false
-                    self.processingStatus = "Render error: \(error.localizedDescription)"
-                    self.appendLog("[ERROR] Render execution failed: \(error.localizedDescription)")
-                    SleepManager.shared.allowSleep()
-                    self.showToast("Render failed: \(error.localizedDescription)", icon: "xmark.octagon")
-                }
-            }
+        launch(args, runID: runID) {
+            try? FileManager.default.removeItem(at: tempJsonURL)
         }
     }
 
-    public func cancel() {
-        Task {
-            await ProcessBridge.shared.cancel()
+    public func startGalleryScan() {
+        guard !isProcessing else { return }
+        guard let video = selectedVideoURLs.first else {
+            showToast("Select a video in the Generator first.", icon: "exclamationmark.triangle")
+            return
         }
+        let runID = beginJob(status: "Scanning video for characters...", reason: "Focus scanning characters")
+        galleryProfiles.removeAll()
+        launch(["-v", video.path, "--mode", mode.rawValue, "--gallery-scan"], runID: runID)
+    }
+
+    public func cancel() {
+        // Whatever the stopped engine still reports belongs to a job nobody is waiting for
+        currentRunID = UUID()
+        ProcessBridge.terminateCurrentProcess()
+        finishJob(status: "Cancelled")
+        progressValue = 0.0
+        showToast("Process cancelled", icon: "slash.circle")
+    }
+
+    private var currentRunID = UUID()
+
+    private func beginJob(status: String, reason: String) -> UUID {
+        currentRunID = UUID()
+        isProcessing = true
+        progressValue = 0.0
+        processingStatus = status
+        episodeProgressBadge = nil
+        episodeProgressBar = 0.0
+        currentEpisodeEta = nil
+        seasonBatchEta = nil
+        if settings.preventSleep {
+            SleepManager.shared.preventSleep(reason: reason)
+        }
+        return currentRunID
+    }
+
+    private func finishJob(status: String) {
         isProcessing = false
-        processingStatus = "Cancelled"
+        processingStatus = status
         episodeProgressBadge = nil
         episodeProgressBar = 0.0
         currentEpisodeEta = nil
         seasonBatchEta = nil
         SleepManager.shared.allowSleep()
-        showToast("Process cancelled", icon: "slash.circle")
+    }
+
+    private func launch(_ args: [String], runID: UUID, cleanup: @escaping @Sendable () -> Void = {}) {
+        let ticket = ProcessBridge.reserve()
+        let (events, sink) = AsyncStream.makeStream(of: BridgeEvent.self)
+        // One consumer, so events are handled in the order the engine sent them
+        Task {
+            for await event in events where runID == currentRunID {
+                handleBridgeEvent(event)
+            }
+        }
+        Task {
+            var failure: String?
+            do {
+                try await ProcessBridge.shared.run(arguments: args, ticket: ticket) { sink.yield($0) }
+            } catch {
+                failure = error.localizedDescription
+            }
+            cleanup()
+            if let failure {
+                sink.yield(.error(failure))
+            }
+            sink.finish()
+        }
     }
 
     private func handleBridgeEvent(_ event: BridgeEvent) {
@@ -676,44 +782,34 @@ public final class AppState: ObservableObject {
             self.processingStatus = status
         case .galleryResults(let profiles):
             self.galleryProfiles = profiles
-            self.isProcessing = false
-            self.processingStatus = "Found \(profiles.count) character profile(s)."
-            SleepManager.shared.allowSleep()
+            finishJob(status: "Found \(profiles.count) character profile(s).")
+            self.progressValue = 1.0
+            showToast(profiles.isEmpty ? "No faces found. Check the detection mode." : "Found \(profiles.count) character profile(s)!", icon: "person.2.fill")
         case .reviewReady(let clips):
             self.detectedClips = clips
-            self.isProcessing = false
-            self.currentEpisodeEta = nil
-            self.seasonBatchEta = nil
-            self.processingStatus = "Scan complete! Found \(clips.count) clip(s)."
+            finishJob(status: "Scan complete! Found \(clips.count) clip(s).")
             self.appendLog("[INFO] Scan finished successfully with \(clips.count) candidate clip(s).")
-            SleepManager.shared.allowSleep()
             if settings.autoRender && !clips.isEmpty {
                 startRender()
             }
         case .renderComplete(let out):
-            self.isProcessing = false
-            self.currentEpisodeEta = nil
-            self.seasonBatchEta = nil
+            let url = URL(fileURLWithPath: out)
+            // The engine may have changed the extension to one the codec fits into
+            self.outputURL = url
+            self.finishedOutputs.insert(url)
+            finishJob(status: "Render complete! Saved to \(url.lastPathComponent)")
             self.progressValue = 1.0
-            self.processingStatus = "Render complete! Saved to \(URL(fileURLWithPath: out).lastPathComponent)"
-            self.appendLog("[SUCCESS] Scenepack successfully rendered: \(out)")
-            SleepManager.shared.allowSleep()
             NSSound(named: "Glass")?.play()
             showToast("Scenepack successfully rendered!", icon: "checkmark.seal.fill")
         case .audioTracks(let tracks):
             self.audioTracks = tracks + [AudioTrackItem(index: -1, label: "Keep All Audio Tracks (Multi-Audio)")]
         case .masterConcatComplete(let out):
-            self.isProcessing = false
-            self.currentEpisodeEta = nil
-            self.seasonBatchEta = nil
-            self.processingStatus = "Master scenepack created: \(URL(fileURLWithPath: out).lastPathComponent)"
-            SleepManager.shared.allowSleep()
+            finishJob(status: "Master scenepack created: \(URL(fileURLWithPath: out).lastPathComponent)")
         case .error(let msg):
-            self.isProcessing = false
-            self.currentEpisodeEta = nil
-            self.seasonBatchEta = nil
-            self.processingStatus = "Error: \(msg)"
-            SleepManager.shared.allowSleep()
+            // The engine reports a failure as an event and again through its exit code
+            guard isProcessing else { return }
+            finishJob(status: "Error: \(msg)")
+            self.appendLog("[ERROR] \(msg)")
             showToast("Error: \(msg)", icon: "xmark.octagon")
         }
     }
@@ -737,7 +833,7 @@ public final class AppState: ObservableObject {
 
         var report = """
         ================================================================================
-        FOCUS AI STUDIO v2.4.2 — FULL SYSTEM & DIAGNOSTIC REPORT
+        FOCUS AI STUDIO \(Self.appVersion) — FULL SYSTEM & DIAGNOSTIC REPORT
         Generated: \(dateStr)
         ================================================================================
 

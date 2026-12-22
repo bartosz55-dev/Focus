@@ -1,3 +1,4 @@
+import _sandbox  # noqa: F401  (keeps tests out of the real home folder)
 import os
 import json
 import tempfile
@@ -13,6 +14,13 @@ from PySide6.QtWidgets import QApplication
 app = QApplication.instance()
 if app is None:
     app = QApplication([])
+
+
+def fake_ffmpeg(cmd, *args, **kwargs):
+    """Stands in for FFmpeg: succeeds and leaves the output file behind, as the real one does."""
+    if Path(str(cmd[-1])).suffix in (".mov", ".mp4", ".mkv"):
+        Path(str(cmd[-1])).write_bytes(b"video")
+    return MagicMock(returncode=0, stdout="", stderr="")
 
 
 class TestCodecsAndContainers(unittest.TestCase):
@@ -55,7 +63,7 @@ class TestCodecsAndContainers(unittest.TestCase):
                  patch.object(self.generator, "_get_video_duration", return_value=10.0), \
                  patch.object(self.generator, "_probe_color_metadata", return_value={"is_hdr": False, "vf_tonemap": []}):
 
-                mock_subproc.return_value = MagicMock(returncode=0, stdout="", stderr="")
+                mock_subproc.side_effect = fake_ffmpeg
 
                 # Run extract_and_concat with prores and mp4 output path
                 self.generator.extract_and_concat(
@@ -77,6 +85,8 @@ class TestCodecsAndContainers(unittest.TestCase):
                 # Check pixel format is 10-bit 4:2:2
                 pix_fmt_idx = chunk_cmd.index("-pix_fmt")
                 self.assertEqual(chunk_cmd[pix_fmt_idx + 1], "yuv422p10le")
+                self.assertTrue((tmp_path / "result.mov").exists())
+                self.assertFalse(output_mp4.exists())
 
     def test_custom_container_mkv_and_mov(self):
         """Verify custom container formats produce proper file extensions."""
@@ -91,7 +101,7 @@ class TestCodecsAndContainers(unittest.TestCase):
                  patch.object(self.generator, "_get_video_duration", return_value=10.0), \
                  patch.object(self.generator, "_probe_color_metadata", return_value={"is_hdr": False, "vf_tonemap": []}):
 
-                mock_subproc.return_value = MagicMock(returncode=0, stdout="", stderr="")
+                mock_subproc.side_effect = fake_ffmpeg
 
                 # Request MKV container
                 self.generator.extract_and_concat(

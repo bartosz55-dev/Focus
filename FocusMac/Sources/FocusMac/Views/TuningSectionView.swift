@@ -196,12 +196,8 @@ public struct TuningSectionView: View {
                                 }
                                 .pickerStyle(.menu)
                                 .frame(maxWidth: .infinity)
-                                .onChange(of: appState.settings.videoCodec) { newCodec in
-                                    if newCodec == .prores && appState.settings.containerFormat == .mp4 {
-                                        appState.settings.containerFormat = .mov
-                                        appState.updateOutputContainerExtension(.mov)
-                                        appState.showToast("ProRes: Container switched to QuickTime MOV", icon: "video.badge.checkmark")
-                                    }
+                                .onChange(of: appState.settings.videoCodec) { _ in
+                                    appState.matchContainerToCodec()
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -217,8 +213,8 @@ public struct TuningSectionView: View {
                                 }
                                 .pickerStyle(.menu)
                                 .frame(maxWidth: .infinity)
-                                .onChange(of: appState.settings.containerFormat) { newFormat in
-                                    appState.updateOutputContainerExtension(newFormat)
+                                .onChange(of: appState.settings.containerFormat) { _ in
+                                    appState.matchContainerToCodec()
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -281,6 +277,26 @@ public struct TuningSectionView: View {
                                     .toggleStyle(.checkbox)
                                     .font(.system(size: 11, weight: .medium))
                                     .help("Export .xml FCPXML timeline for Premiere Pro & DaVinci Resolve")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+
+                            HStack(spacing: 10) {
+                                Toggle(appState.localized("normalize_audio"), isOn: $appState.settings.audioNormalize)
+                                    .toggleStyle(.checkbox)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .help("EBU R128 loudness normalization (-16 LUFS, -1.5 dBTP)")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                                Toggle(appState.localized("deinterlace"), isOn: $appState.settings.deinterlace)
+                                    .toggleStyle(.checkbox)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .help("BWDIF deinterlacing for 1080i broadcasts and DVD rips")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                                Toggle(appState.localized("auto_crop"), isOn: $appState.settings.autoCrop)
+                                    .toggleStyle(.checkbox)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .help("Detect and remove cinematic black bars")
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
