@@ -3024,16 +3024,7 @@ class ScenePackGenerator:
             procs = list(self._active_subprocesses)
             self._active_subprocesses.clear()
         for proc in procs:
-            if PlatformManager.is_windows():
-                try:
-                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True,
-                                   creationflags=PlatformManager.get_creation_flags())
-                except Exception:
-                    pass
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+            self._stop_process(proc)
         for proc in procs:
             try:
                 proc.wait(timeout=1)
@@ -3042,6 +3033,23 @@ class ScenePackGenerator:
                     proc.kill()
                 except Exception:
                     pass
+
+    @staticmethod
+    def _stop_process(proc: subprocess.Popen) -> None:
+        """
+        Asks a process to stop. On Windows the ffmpeg.exe of Chocolatey or Scoop is only a launcher; the real
+        FFmpeg is its child, which would go on writing and keep the pipes open.
+        """
+        if PlatformManager.is_windows():
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True,
+                               creationflags=PlatformManager.get_creation_flags())
+            except Exception:
+                pass
+        try:
+            proc.terminate()
+        except Exception:
+            pass
 
     def run_subprocess(self, cmd, **kwargs):
         """
@@ -3073,7 +3081,7 @@ class ScenePackGenerator:
         self.register_subprocess(proc)
         try:
             if self.is_cancelled:
-                proc.terminate()
+                self._stop_process(proc)
             if on_stdout_line:
                 stderr_parts: List[str] = []
                 reader = threading.Thread(target=lambda: stderr_parts.append(proc.stderr.read()), daemon=True)
@@ -3086,6 +3094,8 @@ class ScenePackGenerator:
             stdout, stderr = proc.communicate(timeout=timeout)
             return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
         except subprocess.TimeoutExpired as e:
+            if PlatformManager.is_windows():
+                self._stop_process(proc)
             proc.kill()
             stdout, stderr = proc.communicate()
             raise subprocess.TimeoutExpired(cmd, timeout, output=stdout, stderr=stderr) from e
