@@ -93,10 +93,10 @@ class TestBackendSeparationAndCleanImports(unittest.TestCase):
         self.assertIn("v1.21", cl_pl)
 
     def test_focus_debug_log_creation(self):
-        """Verify get_app_dir creates Focus_Logs directory in user Documents folder."""
+        """Verify get_app_dir creates the log folder of this system (Focus on macOS, Focus/Logs on Windows)."""
         import scenepack_generator_backend as backend
         app_dir = backend.get_app_dir()
-        self.assertIn(app_dir.name, ("Focus", "Focus_Logs"))
+        self.assertTrue({"Focus", "Focus_Logs"} & {app_dir.name, app_dir.parent.name}, app_dir)
         log_file = app_dir / "focus_debug.log"
         self.assertTrue(log_file.exists())
 

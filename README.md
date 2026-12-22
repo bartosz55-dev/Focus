@@ -58,7 +58,7 @@ Focus checks your system at startup and enables the matching hardware encoder:
 * Windows with NVIDIA: NVENC (`h264_nvenc`, `hevc_nvenc`, `av1_nvenc`)
 * Windows with AMD: AMF (`h264_amf`, `hevc_amf`, `av1_amf`)
 * Windows with Intel: QuickSync (`h264_qsv`, `hevc_qsv`, `av1_qsv`)
-* Fallback: multi-threaded CPU software encoding (`libx264`, `libx265`, `libsvtav1`, `prores_ks`)
+* Fallback: multi-threaded CPU software encoding (`libx264`, `libx265`, `libsvtav1` or `libaom-av1`, `prores_ks`)
 
 ## Installation and setup
 
