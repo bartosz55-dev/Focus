@@ -426,7 +426,7 @@ setup_crash_logger()
 # Initialize OpenCV OpenCL GPU Acceleration
 init_gpu_acceleration()
 
-APP_VERSION = "v2.4.6"
+APP_VERSION = "v2.4.7"
 STUDIO_AUDIO_BITRATE = "320k"
 LIMITED_AUDIO_BITRATE = "192k"  # with a size limit the picture needs the space more
 
@@ -2007,6 +2007,9 @@ def get_changelog_text(lang_name: str = "English") -> str:
     if lang_name in ("Polski", "Polish"):
         return (
             f"=== Historia Wersji i Zmiany Projektu Focus ({APP_VERSION}) ===\n\n"
+            "• v2.4.7 (Numer wersji i podpis aplikacji Qt na Macu):\n"
+            "  - Mac, wersja Qt: Finder pokazuje prawdziwy numer wersji aplikacji. Wcześniej zawsze było tam 0.0.0.\n"
+            "  - Mac, wersja Qt: aplikacja ma pełny podpis. Wcześniej macOS mógł zgłosić pobraną aplikację jako uszkodzoną.\n\n"
             "• v2.4.6 (Ocena klipów, wznawianie renderu i biblioteka postaci):\n"
             "  - Ocena klipów: po skanie każdy klip dostaje od 0 do 100 punktów. Zostaw najlepsze klipy albo najlepsze minuty i zmieniaj wybór bez nowego skanu.\n"
             "  - Solo albo razem: tylko klipy, w których nie widać innej twarzy, albo tylko te z drugą wybraną postacią.\n"
@@ -2346,6 +2349,9 @@ def get_changelog_text(lang_name: str = "English") -> str:
     else:
         return (
             f"=== Focus Project Changelog & Version History ({APP_VERSION}) ===\n\n"
+            "• v2.4.7 (Version number and signature of the Qt app on Mac):\n"
+            "  - Mac, Qt version: Finder shows the real version number of the app. Before, it always said 0.0.0.\n"
+            "  - Mac, Qt version: the app has a complete signature. Before, macOS could report the downloaded app as damaged.\n\n"
             "• v2.4.6 (Clip ratings, resumable renders and a character library):\n"
             "  - Clip ratings: every clip gets a score from 0 to 100 after the scan. Keep the best clips or the best minutes and change your mind without a new scan.\n"
             "  - Solo or together: keep only clips where nobody else's face is visible, or only those with a second chosen character.\n"

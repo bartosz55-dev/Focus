@@ -2,6 +2,7 @@ import PyInstaller.__main__
 import os
 import sys
 import shutil
+import subprocess
 from pathlib import Path
 
 import platform
@@ -125,6 +126,9 @@ if png_path.exists():
 
 print(f"Running PyInstaller with arguments: {' '.join(args)}")
 PyInstaller.__main__.run(args)
+
+if platform.system() == "Darwin":
+    subprocess.run([sys.executable, "scripts/finish_mac_app.py", "dist/Focus.app"], check=True)
 
 # Clean up temporary build artifacts
 print("\nCleaning up temporary build directories and spec files...")

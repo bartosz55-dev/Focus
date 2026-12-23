@@ -859,6 +859,15 @@ private func loadAllChangelog(lang: String) -> [ChangelogItem] {
 
 private let fallbackChangelogEntries: [ChangelogItem] = [
     ChangelogItem(
+        version: "v2.4.7",
+        date: "2026-12-23",
+        title: "Version number and signature of the Qt app on Mac",
+        points: [
+            "Mac, Qt version: Finder shows the real version number of the app. Before, it always said 0.0.0.",
+            "Mac, Qt version: the app has a complete signature. Before, macOS could report the downloaded app as damaged."
+        ]
+    ),
+    ChangelogItem(
         version: "v2.4.6",
         date: "2026-12-22",
         title: "Clip ratings, resumable renders and a character library",

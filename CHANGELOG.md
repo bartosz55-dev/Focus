@@ -6,6 +6,11 @@ All notable changes, milestones, and release notes for **Focus AI Scenepack Gene
 
 ---
 
+## v2.4.7 (2026-12-23) - Version number and signature of the Qt app on Mac
+
+* Mac, Qt version: Finder shows the real version number of the app. Before, it always said 0.0.0.
+* Mac, Qt version: the app has a complete signature. Before, macOS could report the downloaded app as damaged.
+
 ## v2.4.6 (2026-12-22) - Clip ratings, resumable renders and a character library
 
 * Clip ratings: every clip gets a score from 0 to 100 after the scan. Keep the best clips or the best minutes and change your mind without a new scan.

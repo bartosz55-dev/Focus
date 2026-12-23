@@ -108,9 +108,9 @@ public enum SettingsSubTab: String, CaseIterable, Identifiable, Sendable {
 
 @MainActor
 public final class AppState: ObservableObject {
-    public static let appVersion: String = "v2.4.6"
-    public static let appVersionShort: String = "2.4.6"
-    public static let appBuild: String = "246"
+    public static let appVersion: String = "v2.4.7"
+    public static let appVersionShort: String = "2.4.7"
+    public static let appBuild: String = "247"
     public static let repositoryURL: String = "https://github.com/bartosz55-dev/Focus"
 
     // Media selections
